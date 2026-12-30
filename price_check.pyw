@@ -23,11 +23,11 @@ except OSError:
 from PIL import Image
 
 import game_eyes as eyes
+import updater
 from cube import Cubes, Want
 from market import SITE, Market, Result
 from view import FONT, GRAY, RED, PriceView, money
 
-VERSION = "0.1.1"
 TITLE = "楓之谷查價"
 HOME = Path(os.environ.get("PRICE_CHECK_HOME") or Path(os.environ["LOCALAPPDATA"]) / "maple-price-check")
 SETTINGS = HOME / "settings.json"
@@ -38,12 +38,16 @@ SIGHT = 1000  # 抓滑鼠上下左右這麼遠的畫面，說明框不會比這�
 # F12 是 Windows 留給除錯工具的，不能用
 KEYS = {**{f"F{n}": 0x6F + n for n in range(1, 12)}, "`（數字 1 左邊）": 0xC0, "Pause": 0x13, "Scroll Lock": 0x91}
 UP_PRICE = (990, 9900, 11)  # 奇幻方塊用 UP 買：一顆、一組、一組幾顆
+GOLD = "#fff3cd"
+CHECK_AGAIN = 6 * 3600  # 秒。開著不關時，隔這麼久看一次有沒有新版
+RETRY = 300  # 秒。檢查失敗（例如剛好斷線）時，隔這麼久再試
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 user32.GetWindowLongPtrW.argtypes, user32.GetWindowLongPtrW.restype = [wintypes.HWND, ctypes.c_int], ctypes.c_ssize_t
 user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
 user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
 user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 
 
 class Hotkey(threading.Thread):
@@ -58,6 +62,11 @@ class Hotkey(threading.Thread):
     def use(self, key):
         user32.PostThreadMessageW(self.thread, 0x8000, KEYS[key], 0)  # WM_APP
 
+    def close(self):
+        """把快捷鍵還回去。更新後重開的新版馬上就要用。"""
+        user32.PostThreadMessageW(self.thread, 0x0012, 0, 0)  # WM_QUIT
+        self.join(2)
+
     def run(self):
         self.thread = ctypes.windll.kernel32.GetCurrentThreadId()
         msg = wintypes.MSG()
@@ -69,6 +78,7 @@ class Hotkey(threading.Thread):
                 self.tell("hotkey", bool(user32.RegisterHotKey(None, 1, 0x4000, msg.wParam)))  # 按住不放只算一次
             elif msg.message == 0x0312:  # WM_HOTKEY
                 self.tell("key", look_here())
+        user32.UnregisterHotKey(None, 1)
 
 
 def look_here():
@@ -114,6 +124,26 @@ class Eyes(threading.Thread):
             if seen.state != "none" or turns <= 0 or not self.jobs.empty():
                 return *picture, seen
             picture = None
+
+
+def watch_updates(tell):
+    """在背景看有沒有新版，有就說一聲。使用者按了才會下載。"""
+    for _ in range(20):  # 剛更新完時，舊的那個可能還沒完全結束
+        if updater.remove_old():
+            break
+        time.sleep(1)
+    while True:
+        wait = CHECK_AGAIN
+        try:
+            info = updater.check()
+            if info:
+                tell("new_version", info)
+                return
+        except Exception as e:  # 不影響查價，記下來就好
+            wait = RETRY
+            HOME.mkdir(parents=True, exist_ok=True)
+            (HOME / "update-error.txt").write_text(f"{time.ctime()} {e!r}\n", "utf-8")
+        time.sleep(wait)
 
 
 class Popup:
@@ -185,11 +215,11 @@ class App:
     def __init__(self):
         self.settings = {**DEFAULTS, **self.read_settings()}
         self.events = queue.Queue()
-        tell = lambda kind, value=None: self.events.put((kind, value))  # noqa: E731
+        self.next = None  # 更新好的 exe，關掉這個之後要開的
         self.names, self.asker, self.others, self.hint, self.pressed, self.closing = None, None, (), "", None, False
 
         r = self.root = tk.Tk()
-        r.title(f"{TITLE} {VERSION}")
+        r.title(f"{TITLE} {updater.VERSION}")
         icon = eyes.ASSETS / "icon.ico"
         if icon.exists():
             r.iconbitmap(default=str(icon))
@@ -197,6 +227,7 @@ class App:
         ttk.Style().configure(".", font=(FONT, 10))
         r.protocol("WM_DELETE_WINDOW", self.quit)
         self.scale = r.winfo_fpixels("1i") / 96
+        self.update_bar = tk.Label(r, bg=GOLD, anchor="w", justify="left", padx=14, pady=8, wraplength=round(440 * self.scale))
         self.status = ttk.Label(r, text="正在準備…", padding=(14, 10, 14, 4), font=(FONT, 10, "bold"))
         self.status.pack(anchor="w")
         self.tabs = ttk.Notebook(r)
@@ -209,10 +240,12 @@ class App:
         r.geometry(f"{round(500 * self.scale)}x{round(640 * self.scale)}")
         r.minsize(round(470 * self.scale), round(420 * self.scale))
 
-        self.market = Market(HOME / "browser", lambda result: tell("price", result))
-        self.eyes = Eyes(tell)
-        self.hotkey = Hotkey(tell)
+        self.market = Market(HOME / "browser", lambda result: self.tell("price", result))
+        self.eyes = Eyes(self.tell)
+        self.hotkey = Hotkey(self.tell)
         self.hotkey.use(self.settings["hotkey"])
+        if updater.frozen():
+            threading.Thread(target=watch_updates, args=(self.tell,), daemon=True).start()
         self.polling = r.after(40, self.poll)
 
     @staticmethod
@@ -432,6 +465,14 @@ class App:
 
     # ------------------------------------------------------------ 背景傳回來的消息
 
+    def tell(self, kind, value=None):
+        """背景的執行緒用這個傳消息給視窗，順便叫醒它。
+
+        視窗的畫面被別的程式抓過之後（例如分享螢幕的選單），打包好的 exe 會一直睡到有新訊息才醒，按快捷鍵就沒反應。
+        """
+        self.events.put((kind, value))
+        user32.PostMessageW(self.popup.hwnd, 0, 0, 0)  # WM_NULL，本身沒有作用
+
     def poll(self):
         while True:
             try:
@@ -478,12 +519,45 @@ class App:
         if place is self.popup and self.popup.open:
             self.popup.refresh()
 
+    # ------------------------------------------------------------ 更新
+
+    def say_update(self, text, do=None):
+        """最上面那條黃色的提示。do 是按下去要做的事。"""
+        self.update_bar.config(text=text, cursor="hand2" if do else "")
+        self.update_bar.bind("<Button-1>", lambda e: do and do())
+        self.update_bar.pack(fill="x", before=self.status)
+
+    def on_new_version(self, info):
+        self.say_update(f"有新版 {info['version']}，按這裡更新（會自動重開）", lambda: self.update(info))
+
+    def update(self, info):
+        self.say_update("正在下載新版…")  # 下載中再按沒有作用
+
+        def work():
+            try:
+                self.tell("updated", updater.install(info, lambda share: self.tell("download", share)))
+            except Exception as e:
+                self.tell("update_failed", str(e) or type(e).__name__)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_download(self, share):
+        self.say_update(f"正在下載新版… {share:.0%}")
+
+    def on_update_failed(self, why):
+        self.say_update(f"更新失敗（{why}）。按這裡打開下載頁，自己下載新版", lambda: webbrowser.open(updater.PAGE))
+
+    def on_updated(self, exe):
+        self.next = exe
+        self.root.after(0, self.quit)  # 等這一輪的消息處理完再關
+
     def quit(self):
         self.save()
         self.root.after_cancel(self.polling)
         self.popup.close()
         self.root.withdraw()
         self.market.close()
+        self.hotkey.close()
         self.root.destroy()
 
 
@@ -637,6 +711,7 @@ class CubeTab:
 if __name__ == "__main__":
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     # 同一個資料夾只能開一個（測試時會指定別的資料夾）
     mutex = kernel32.CreateMutexW(None, False, "maple-price-check" + os.environ.get("PRICE_CHECK_HOME", "").replace("\\", "/"))
     if ctypes.get_last_error() == 183:
@@ -644,4 +719,8 @@ if __name__ == "__main__":
         messagebox.showinfo(TITLE, f"{TITLE}已經開著了。")
     else:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("maple-price-check")
-        App().root.mainloop()
+        app = App()
+        app.root.mainloop()
+        if app.next:
+            kernel32.CloseHandle(mutex)  # 不先放掉，新版會以為已經開著了
+            updater.launch(app.next)

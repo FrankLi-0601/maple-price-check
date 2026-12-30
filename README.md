@@ -17,7 +17,7 @@
 
 第一次開時 Windows 可能會顯示「Windows 已保護您的電腦」，因為這個程式沒有買數位簽章。確定是從上面的連結下載的，再按「其他資訊」→「仍要執行」。
 
-有新版時工具不會自己提醒，要回來這裡看。換新版時先關掉舊的，再把舊的檔案換成新的，設定會留著。
+有新版時，視窗上方會出現黃色的提示，按下去才會下載，更新完會自動重開，設定會留著。工具打開時和之後每 6 小時，會到 GitHub 看一次有沒有新版。
 
 ## 怎麼用
 
@@ -72,6 +72,7 @@ py -m PyInstaller MaplePriceCheck.spec --noconfirm
 | `market.py`、`browser.py` | 用背景的 Edge 開官網交易所，把網頁上的字變成價格 |
 | `cube.py` | 方塊機率 |
 | `view.py` | 價格的畫面 |
+| `updater.py` | 檢查和安裝新版 |
 | `assets\` | 道具名單、潛能機率表、認字的模型、圖示 |
 
 - **官網有新道具時**：`py tools\read_names.py`，更新 `assets\names.json`。
@@ -79,6 +80,6 @@ py -m PyInstaller MaplePriceCheck.spec --noconfirm
 - **官網的規矩**：robots.txt 不准程式讀 `/api/`。所以只開一般的網頁，一次查使用者指定的一樣，不要自己一直查，也不要大量抓。被拒絕時照它說的時間等，不要繞過。
 - **測試的視窗**開在看不見的 Windows 桌面，不會蓋住正在玩的遊戲。
 - **真的遊戲截圖**（`tests\samples\box*`）只留在作者的電腦，沒有放上來。沒有截圖時，用到它們的測試會自動略過。
-- **發布新版**：改 `price_check.pyw` 的 `VERSION`，打包，再建立同版號的 Release（例如 `v0.1.1`）並附上 exe。
+- **發布新版**：改 `updater.py` 的 `VERSION`，打包，再建立同版號的 Release（例如 `v0.2.0`）並附上 exe。大家的工具看的是 Release，發布出去就會提示他們更新。
 
 認字用的是 PaddleOCR 的 PP-OCRv6 模型（Apache License 2.0，授權內容在 `assets\reader-license.txt`）。這是玩家自製的工具，和 Nexon、Toben Studio 無關。

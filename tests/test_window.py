@@ -1,4 +1,5 @@
 """視窗的行為。視窗開在看不見的桌面，不會打擾正在玩的遊戲；不連官網，也不會真的占用快捷鍵。"""
+import threading
 import time
 import unittest
 from unittest import mock
@@ -228,6 +229,64 @@ class Window(unittest.TestCase):
         self.assertIn("上架 3 件", self.text(self.app.view))
         self.assertFalse(self.popup.open)
 
+    def wait(self, until):
+        """讓視窗跑一下，直到 until() 成立。"""
+        end = time.monotonic() + 5
+        while not until() and time.monotonic() < end:
+            self.app.root.update()
+            time.sleep(0.01)
+        return until()
+
+    def test_update(self):
+        bar, go = self.app.update_bar, threading.Event()
+
+        def install(info, on_progress):
+            on_progress(0.5)
+            go.wait(5)
+            return "new.exe"
+
+        self.app.root.update()
+        self.assertFalse(bar.winfo_ismapped())
+        with mock.patch.object(pc.updater, "install", side_effect=install) as installs:
+            self.app.tell("new_version", {"version": "9.0.0"})
+            self.assertTrue(self.wait(bar.winfo_ismapped))
+            self.assertIn("有新版 9.0.0", bar["text"])
+            self.assertLess(bar.winfo_y(), self.app.status.winfo_y())
+            installs.assert_not_called()  # 沒有按就不下載
+            bar.event_generate("<Button-1>")
+            self.assertTrue(self.wait(lambda: "50%" in bar["text"]))
+            bar.event_generate("<Button-1>")  # 下載中再按沒有作用
+            self.app.root.update()
+            self.assertIsNone(self.app.next)
+            go.set()
+            self.assertTrue(self.wait(lambda: self.app.hotkey.close.called))  # 快捷鍵要先還回去，新版才拿得到
+            self.assertEqual((self.app.next, installs.call_count), ("new.exe", 1))
+        self.market.close.assert_called_once()
+        self.assertRaises(pc.tk.TclError, self.app.root.winfo_exists)  # 視窗自己關掉了
+
+    def test_update_failed(self):
+        with mock.patch.object(pc.updater, "install", side_effect=OSError("下載的檔案不完整")), mock.patch.object(pc.webbrowser, "open") as page:
+            self.app.on_new_version({"version": "9.0.0"})
+            self.app.root.update()
+            bar = self.app.update_bar
+            bar.event_generate("<Button-1>")
+            self.assertTrue(self.wait(lambda: "更新失敗（下載的檔案不完整）" in bar["text"]))
+            page.assert_not_called()
+            bar.event_generate("<Button-1>")
+            page.assert_called_once_with(pc.updater.PAGE)
+        self.assertIsNone(self.app.next)
+
+    def test_news_wakes_the_window(self):
+        msg = pc.wintypes.MSG()
+
+        def waiting():
+            return pc.user32.PeekMessageW(pc.ctypes.byref(msg), pc.wintypes.HWND(self.popup.hwnd), 0, 0, 1)
+
+        while waiting():
+            pass
+        self.app.tell("hotkey", True)
+        self.assertTrue(waiting())
+
     def test_hotkey_taken(self):
         self.app.on_hotkey(False)
         self.assertIn("被別的程式占用", self.app.status["text"])
@@ -279,6 +338,18 @@ class Window(unittest.TestCase):
         self.app.on_price(m.Result(item, time.time(), 128, 145555555))
         self.assertEqual(tab.price.get(), "14555.6")
         self.assertFalse(self.popup.open)
+
+
+class Updates(unittest.TestCase):
+    def test_keeps_looking(self):
+        """舊檔還在用就等一下；斷線 5 分鐘後再試；沒有新版 6 小時後再看。"""
+        told, new = [], {"version": "9.0.0"}
+        with mock.patch.object(pc.updater, "remove_old", side_effect=[False, True]), mock.patch.object(pc.time, "sleep") as sleep, \
+                mock.patch.object(pc.updater, "check", side_effect=[OSError("斷線"), None, new]):
+            pc.watch_updates(lambda *a: told.append(a))
+        self.assertEqual(told, [("new_version", new)])
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 300, 6 * 3600])
+        self.assertIn("斷線", (pc.HOME / "update-error.txt").read_text("utf-8"))
 
 
 class Looking(unittest.TestCase):
