@@ -1,0 +1,5 @@
+__pycache__/
+build/
+dist/
+# 真的遊戲截圖，只留在作者的電腦
+tests/samples/box*

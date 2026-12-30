@@ -1,0 +1,647 @@
+"""楓之谷查價：滑鼠指著遊戲裡的道具，按一下快捷鍵，旁邊跳出官網交易所現在的價格。
+
+只看螢幕、只開官網的一般網頁，不會送任何按鍵或滑鼠給遊戲。
+"""
+import ctypes
+import json
+import os
+import queue
+import threading
+import time
+import tkinter as tk
+import webbrowser
+from ctypes import wintypes
+from pathlib import Path
+from tkinter import messagebox, ttk
+from urllib.parse import quote
+
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except OSError:
+    pass
+
+from PIL import Image
+
+import game_eyes as eyes
+from cube import Cubes, Want
+from market import SITE, Market, Result
+from view import FONT, GRAY, RED, PriceView, money
+
+VERSION = "0.1.1"
+TITLE = "楓之谷查價"
+HOME = Path(os.environ.get("PRICE_CHECK_HOME") or Path(os.environ["LOCALAPPDATA"]) / "maple-price-check")
+SETTINGS = HOME / "settings.json"
+PICTURES = HOME / "pictures"
+DEFAULTS = {"hotkey": "F9", "keep": True, "cube": {}}
+KEEP_PICTURES = 20  # 看不懂的畫面最多留幾張
+SIGHT = 1000  # 抓滑鼠上下左右這麼遠的畫面，說明框不會比這更大
+# F12 是 Windows 留給除錯工具的，不能用
+KEYS = {**{f"F{n}": 0x6F + n for n in range(1, 12)}, "`（數字 1 左邊）": 0xC0, "Pause": 0x13, "Scroll Lock": 0x91}
+UP_PRICE = (990, 9900, 11)  # 奇幻方塊用 UP 買：一顆、一組、一組幾顆
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+user32.GetWindowLongPtrW.argtypes, user32.GetWindowLongPtrW.restype = [wintypes.HWND, ctypes.c_int], ctypes.c_ssize_t
+user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+
+class Hotkey(threading.Thread):
+    """等使用者按快捷鍵。按下去的當下就把滑鼠附近的畫面抓下來，之後畫面怎麼變都沒關係。"""
+
+    def __init__(self, tell):
+        super().__init__(daemon=True, name="hotkey")
+        self.tell, self.ready = tell, threading.Event()
+        self.start()
+        self.ready.wait(5)
+
+    def use(self, key):
+        user32.PostThreadMessageW(self.thread, 0x8000, KEYS[key], 0)  # WM_APP
+
+    def run(self):
+        self.thread = ctypes.windll.kernel32.GetCurrentThreadId()
+        msg = wintypes.MSG()
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)  # 讓這個執行緒開始可以收訊息
+        self.ready.set()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == 0x8000:
+                user32.UnregisterHotKey(None, 1)
+                self.tell("hotkey", bool(user32.RegisterHotKey(None, 1, 0x4000, msg.wParam)))  # 按住不放只算一次
+            elif msg.message == 0x0312:  # WM_HOTKEY
+                self.tell("key", look_here())
+
+
+def look_here():
+    """(滑鼠位置, 抓到的範圍, 圖)"""
+    x, y = eyes.pointer()
+    (left, top, right, bottom), _ = eyes.monitor_at(x, y)
+    area = max(left, x - SIGHT), max(top, y - SIGHT), min(right, x + SIGHT), min(bottom, y + SIGHT)
+    return (x, y), area, eyes.grab(area)
+
+
+class Eyes(threading.Thread):
+    """在背景認畫面上的道具，不讓視窗卡住。"""
+
+    def __init__(self, tell):
+        super().__init__(daemon=True, name="eyes")
+        self.tell, self.jobs = tell, queue.Queue()
+        self.start()
+
+    def run(self):
+        try:
+            reader = eyes.Reader()
+            names = eyes.Names.load(eyes.ASSETS / "names.json")
+        except Exception as e:
+            self.tell("broken", f"{type(e).__name__}: {e}")
+            return
+        self.tell("names", names)
+        while True:
+            where, picture, turns = self.jobs.get()
+            self.tell("seen", (where, *self.look(picture, turns, reader, names)))
+
+    def look(self, picture, turns, reader, names):
+        """picture 是按下去當時的 look_here()，None 是要重新抓。沒看到說明框就再看，最多看 turns 次，因為它可能慢一點才跳出來。"""
+        while True:
+            if picture is None:
+                time.sleep(0.12)
+                picture = look_here()
+            (x, y), area, img = picture
+            try:
+                seen = eyes.identify(img, x - area[0], y - area[1], reader, names)
+            except Exception as e:  # 一張看不懂不要讓整個工具停掉
+                seen = eyes.Seen("unsure", f"{type(e).__name__}")
+            turns -= 1
+            if seen.state != "none" or turns <= 0 or not self.jobs.empty():
+                return *picture, seen
+            picture = None
+
+
+class Popup:
+    """跳在道具旁邊的小視窗。不會搶走遊戲的鍵盤，點它的時候也一樣。"""
+
+    def __init__(self, app):
+        self.app = app
+        w = self.win = tk.Toplevel(app.root, bg="#888888")
+        w.withdraw()
+        w.overrideredirect(True)
+        w.attributes("-topmost", True)
+        frame = tk.Frame(w, bg="white")
+        frame.pack(padx=1, pady=1)
+        tk.Button(frame, text="✕", bd=0, bg="white", fg=GRAY, activebackground="#eeeeee", font=(FONT, 11), takefocus=0,
+                  command=self.close).place(relx=1.0, x=-20, y=2, anchor="ne")
+        self.view = PriceView(frame, app.actions(self))
+        self.view.pack()
+        frame.winfo_children()[0].lift()
+        w.update_idletasks()
+        self.hwnd = int(w.wm_frame(), 16)
+        style = user32.GetWindowLongPtrW(self.hwnd, -20)
+        user32.SetWindowLongPtrW(self.hwnd, -20, style | 0x08000000 | 0x80)  # 不要變成使用中的視窗、不要出現在工作列
+        self.open, self.spot, self.box, self.timer = False, None, None, None
+
+    def show(self, where, box=None, seconds=None):
+        """where 是滑鼠的位置；box 是說明框在螢幕上的範圍，跳在它旁邊才不會蓋住。"""
+        self.spot, self.box = where, box or (where[0] - 10, where[1] - 10, where[0] + 24, where[1] + 24)
+        if not self.open:
+            self.win.geometry("+-9000+-9000")  # 先在螢幕外面排好，量出高度，才不會閃一下
+            self.win.deiconify()
+            self.win.attributes("-topmost", True)
+            self.open = True
+        self.refresh()
+        if self.timer:
+            self.win.after_cancel(self.timer)
+        self.timer = self.win.after(int(seconds * 1000), self.close) if seconds else None
+
+    def place(self):
+        _, (left, top, right, bottom) = eyes.monitor_at(*self.spot)
+        w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
+        x = self.box[2] + 8
+        if x + w > right:
+            x = self.box[0] - 8 - w  # 右邊放不下就放左邊
+        if x < left:
+            x = max(left, right - w)
+        y = max(top, min(self.box[1], bottom - h))
+        self.win.geometry(f"+{x}+{y}")
+
+    def has(self, x, y):
+        w = self.win
+        return self.open and 0 <= x - w.winfo_rootx() < w.winfo_width() and 0 <= y - w.winfo_rooty() < w.winfo_height()
+
+    def close(self):
+        if self.timer:
+            self.win.after_cancel(self.timer)
+        self.timer, self.open = None, False
+        self.win.withdraw()
+        self.app.left(self)
+
+    def refresh(self):
+        """內容變多變少時，重新擺位置，不要超出螢幕。"""
+        self.win.update_idletasks()
+        self.view.fit()
+        self.win.update_idletasks()
+        self.place()
+
+
+class App:
+    def __init__(self):
+        self.settings = {**DEFAULTS, **self.read_settings()}
+        self.events = queue.Queue()
+        tell = lambda kind, value=None: self.events.put((kind, value))  # noqa: E731
+        self.names, self.asker, self.others, self.hint, self.pressed, self.closing = None, None, (), "", None, False
+
+        r = self.root = tk.Tk()
+        r.title(f"{TITLE} {VERSION}")
+        icon = eyes.ASSETS / "icon.ico"
+        if icon.exists():
+            r.iconbitmap(default=str(icon))
+        r.option_add("*Font", (FONT, 10))
+        ttk.Style().configure(".", font=(FONT, 10))
+        r.protocol("WM_DELETE_WINDOW", self.quit)
+        self.scale = r.winfo_fpixels("1i") / 96
+        self.status = ttk.Label(r, text="正在準備…", padding=(14, 10, 14, 4), font=(FONT, 10, "bold"))
+        self.status.pack(anchor="w")
+        self.tabs = ttk.Notebook(r)
+        self.tabs.pack(fill="both", expand=True, padx=10, pady=(4, 10))
+        self.make_search()
+        self.cube_tab = CubeTab(self)
+        self.make_settings()
+        self.popup = Popup(self)
+        r.update_idletasks()
+        r.geometry(f"{round(500 * self.scale)}x{round(640 * self.scale)}")
+        r.minsize(round(470 * self.scale), round(420 * self.scale))
+
+        self.market = Market(HOME / "browser", lambda result: tell("price", result))
+        self.eyes = Eyes(tell)
+        self.hotkey = Hotkey(tell)
+        self.hotkey.use(self.settings["hotkey"])
+        self.polling = r.after(40, self.poll)
+
+    @staticmethod
+    def read_settings():
+        try:
+            s = json.loads(SETTINGS.read_text("utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(s, dict):
+            return {}
+        # 檔案被改壞的部分就用預設值，不要讓工具打不開
+        good = {"hotkey": lambda v: isinstance(v, str) and v in KEYS, "keep": lambda v: isinstance(v, bool), "cube": lambda v: isinstance(v, dict)}
+        return {k: v for k, v in s.items() if k in good and good[k](v)}
+
+    def save(self):
+        self.settings["cube"] = self.cube_tab.values()
+        HOME.mkdir(parents=True, exist_ok=True)
+        SETTINGS.write_text(json.dumps(self.settings, ensure_ascii=False, indent=1), "utf-8")
+
+    def actions(self, place):
+        """價格畫面上的連結要做的事。place 是哪一個畫面（小視窗或主視窗）。"""
+        return {"variant": lambda r, v: self.ask_variant(place, r, v), "back": lambda: self.back(place),
+                "again": lambda r: self.again(place, r), "site": self.open_site, "pick": lambda item: self.ask(place, item),
+                "type": self.type_name}
+
+    # ------------------------------------------------------------ 畫面
+
+    def make_search(self):
+        tab = self.search_tab = ttk.Frame(self.tabs, padding=10)
+        self.tabs.add(tab, text="查價")
+        line = ttk.Frame(tab)
+        line.pack(fill="x")
+        ttk.Label(line, text="道具名稱").pack(side="left")
+        self.typed = tk.StringVar()
+        self.entry = ttk.Entry(line, textvariable=self.typed)
+        self.entry.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self.typed.trace_add("write", lambda *_: self.suggest())
+        self.entry.bind("<Return>", lambda e: self.pick_first())
+        self.entry.bind("<Down>", lambda e: (self.found.focus_set(), self.found.selection_set(0)) if self.found_items else None)
+        self.found = tk.Listbox(tab, height=8, activestyle="none", exportselection=False, relief="solid", bd=1, highlightthickness=0)
+        self.found_items = []
+        self.found.bind("<ButtonRelease-1>", lambda e: self.pick_found())
+        self.found.bind("<Return>", lambda e: self.pick_found())
+        self.view = PriceView(tab, self.actions(self), lines=0)
+        self.view.pack(fill="both", expand=True, pady=(10, 0))
+        self.view.message("還沒查東西", "到遊戲裡把滑鼠移到道具上，等說明跳出來，按快捷鍵就會在旁邊顯示價格。\n也可以在上面打道具名稱，打一部分就好。", typed=None)
+
+    def make_settings(self):
+        tab = ttk.Frame(self.tabs, padding=14)
+        self.tabs.add(tab, text="設定")
+        line = ttk.Frame(tab)
+        line.pack(anchor="w")
+        ttk.Label(line, text="查價的快捷鍵").pack(side="left")
+        self.key_box = ttk.Combobox(line, values=list(KEYS), state="readonly", width=16)
+        self.key_box.set(self.settings["hotkey"])
+        self.key_box.pack(side="left", padx=8)
+        self.key_box.bind("<<ComboboxSelected>>", lambda e: self.change_key())
+        self.key_note = ttk.Label(tab, text="挑一個遊戲裡沒有用到的鍵。", foreground=GRAY)
+        self.key_note.pack(anchor="w", pady=(4, 14))
+        self.keep_var = tk.BooleanVar(value=self.settings["keep"])
+        ttk.Checkbutton(tab, text=f"看不懂的畫面留下來（最多 {KEEP_PICTURES} 張，只存在這台電腦）", variable=self.keep_var,
+                        command=self.change_keep).pack(anchor="w")
+        ttk.Button(tab, text="打開存圖的資料夾", command=self.open_pictures).pack(anchor="w", pady=(4, 14))
+        self.about = ttk.Label(tab, justify="left", foreground=GRAY, wraplength=round(430 * self.scale))
+        self.about.pack(anchor="w")
+        self.about.config(text="價格來自官網交易所，每次只查你指定的那一樣。方塊機率來自官網公布的潛能機率表"
+                               f"（{self.cube_tab.cubes.date} 版）。\n\n這個工具只看螢幕，不讀遊戲的記憶體，也不會幫你按任何鍵。"
+                               "不過官方的規定是不能用「非授權程式」，沒有寫明哪些算，用不用請自己決定。"
+                               "\n\n認字用的是 PaddleOCR 的 PP-OCRv6 模型（Apache License 2.0）。")
+
+    def say(self, text, colour=""):
+        self.status.config(text=text, foreground=colour)
+
+    # ------------------------------------------------------------ 查價
+
+    def ask(self, place, item, others=(), hint="", fresh=False):
+        """place 是要顯示在哪裡：小視窗或主視窗（App 自己）。"""
+        self.asker, self.others, self.hint = place, tuple(i for i in others if i != item), hint
+        if place is self:
+            self.tabs.select(self.search_tab)
+        place.view.show(Result(item, time.time()), self.others, hint)  # 先換掉上一樣東西的價格
+        self.market.ask(item, fresh)
+
+    def ask_variant(self, place, result, variant):
+        self.asker, self.gear = place, result
+        self.others, self.hint = (), ""
+        self.market.ask_variant(result, variant)
+
+    def back(self, place):
+        """從某一種數值回到整份清單，不用再問官網。"""
+        self.asker = None  # 還沒查完的就不用顯示了
+        place.view.show(self.gear)
+        if place is self.popup:
+            self.popup.refresh()
+
+    def again(self, place, result):
+        if result.variant:
+            self.market.kept.pop((result.item, result.variant.raw), None)
+            self.ask_variant(place, self.gear, result.variant)
+        else:
+            self.ask(place, result.item, self.others, self.hint, fresh=True)
+
+    def left(self, place):
+        if self.asker is place:
+            self.asker = None
+
+    def open_site(self, item):
+        webbrowser.open(f"{SITE}?q={quote(item.zh)}&pick={quote(item.ko)}")
+
+    # ------------------------------------------------------------ 自己打字找
+
+    def type_name(self, text):
+        self.popup.close()
+        self.root.deiconify()
+        self.root.lift()
+        self.tabs.select(self.search_tab)
+        self.root.focus_force()
+        self.typed.set(text)
+        self.entry.focus_set()
+        self.entry.selection_range(0, "end")
+
+    def suggest(self):
+        words = self.typed.get()
+        self.found_items = self.names.search(words) if self.names and words.strip() else []
+        self.found.delete(0, "end")
+        same = [i.zh for i in self.found_items]
+        for i in self.found_items:
+            self.found.insert("end", " " + i.zh + (f"（{i.ko}）" if same.count(i.zh) > 1 else ""))
+        if words.strip():
+            if not self.found_items:
+                self.found.insert("end", " 找不到，換幾個字試試")
+            self.found.config(height=min(8, max(1, len(self.found_items))))
+            self.found.pack(fill="x", pady=(4, 0), before=self.view)
+        else:
+            self.found.pack_forget()
+
+    def pick_first(self):
+        if self.found_items:
+            self.choose(self.found_items[0])
+
+    def pick_found(self):
+        at = self.found.curselection()
+        if at and at[0] < len(self.found_items):
+            self.choose(self.found_items[at[0]])
+
+    def choose(self, item):
+        self.found.pack_forget()
+        self.ask(self, item)
+
+    # ------------------------------------------------------------ 快捷鍵
+
+    def key_pressed(self, where, area, img):
+        p = self.popup
+        was_open, price = p.open, p.view.now is not None and not p.view.now.error
+        if was_open:
+            on_it, same = p.has(*where), abs(where[0] - p.spot[0]) + abs(where[1] - p.spot[1]) <= 6
+            p.close()
+            if on_it or same and price:
+                return  # 指著小視窗按，或滑鼠沒動再按一次：只是要關掉。上次沒查到的話就再查一次
+        if not self.names:
+            p.view.message("還在準備", "剛開起來要等一兩秒，請再按一次。", typed=None)
+            p.show(where, seconds=3)
+            return
+        self.pressed, self.closing = where, was_open and price
+        # 剛才的小視窗可能蓋住了這次的說明框，所以收起來之後重抓一張
+        self.eyes.jobs.put((where, None if was_open else (where, area, img), 2 if self.closing else 4))
+
+    def seen(self, pressed, where, area, img, seen):
+        """pressed 是按下去時滑鼠的位置，where 是抓這張圖時的位置。"""
+        if pressed != self.pressed:  # 又按了別的地方
+            return
+        p = self.popup
+        box = seen.box and (seen.box.left + area[0], seen.box.top + area[1], seen.box.right + area[0], seen.box.bottom + area[1])
+        items = [m.item for m in seen.matches]
+        if seen.state == "ok":
+            best = seen.matches[0]
+            # 名稱被切到一半，或字看得不太清楚，就提醒他看一下對不對
+            hint = "名稱看得不太清楚，確認一下是不是這個。" if best.score < 1 and (seen.box.cut or best.fit < eyes.SURE) else ""
+            self.ask(p, best.item, items[1:], hint)
+        elif seen.state == "none":
+            if self.closing:  # 指著空的地方按，只是要把小視窗關掉
+                return
+            p.view.message("這裡沒有看到道具說明", "把滑鼠停在道具上，等黑色的說明框跳出來再按。", typed="")
+        elif seen.state == "cut":
+            p.view.message("看不到道具名稱", "說明框的上半部超出遊戲畫面了，把道具視窗往下拉一點再按一次。" + ("\n或者是這幾個？" if items else ""), items, seen.text)
+        else:
+            p.view.message("認不出這個道具", (f"讀到的字是「{seen.text}」。" if seen.text else "") + ("是這幾個嗎？" if items else ""), items, seen.text)
+        p.show(where, box, None if seen.state == "ok" or items else 5)
+        if seen.state != "ok":
+            self.keep_picture(where, area, img, seen)
+
+    def keep_picture(self, where, area, img, seen):
+        """看不懂的畫面留在自己電腦上，之後才能改進。"""
+        if not self.settings["keep"]:
+            return
+        try:
+            PICTURES.mkdir(parents=True, exist_ok=True)
+            x, y = where[0] - area[0], where[1] - area[1]
+            Image.fromarray(img[:, :, ::-1]).save(PICTURES / f"{time.strftime('%m%d_%H%M%S')}_{x}_{y}_{seen.state}.png")
+            for old in sorted(PICTURES.glob("*.png"), key=lambda f: f.stat().st_mtime)[:-KEEP_PICTURES]:
+                old.unlink()
+        except OSError:
+            pass
+
+    def change_key(self):
+        self.settings["hotkey"] = self.key_box.get()
+        self.hotkey.use(self.settings["hotkey"])
+        self.save()
+
+    def change_keep(self):
+        self.settings["keep"] = self.keep_var.get()
+        self.save()
+
+    def open_pictures(self):
+        PICTURES.mkdir(parents=True, exist_ok=True)
+        os.startfile(PICTURES)
+
+    # ------------------------------------------------------------ 背景傳回來的消息
+
+    def poll(self):
+        while True:
+            try:
+                kind, value = self.events.get_nowait()
+            except queue.Empty:
+                break
+            getattr(self, f"on_{kind}")(value)
+        self.polling = self.root.after(40, self.poll)
+
+    def on_key(self, value):
+        self.key_pressed(*value)
+
+    def on_seen(self, value):
+        self.seen(*value)
+
+    def on_names(self, names):
+        self.names = names
+        self.suggest()
+        self.tell_ready()
+
+    def on_broken(self, why):
+        self.say(f"認字的檔案打不開，只能打字查價。（{why}）", RED)
+        self.names = eyes.Names.load(eyes.ASSETS / "names.json")
+
+    def on_hotkey(self, ok):
+        self.key_ok = ok
+        self.tell_ready()
+
+    def tell_ready(self):
+        if not self.names or not hasattr(self, "key_ok"):
+            return
+        key = self.settings["hotkey"].split("（")[0]
+        if self.key_ok:
+            self.say(f"滑鼠指著遊戲裡的道具，按 {key} 查價")
+        else:
+            self.say(f"{key} 被別的程式占用了，請到「設定」換一個", RED)
+
+    def on_price(self, result):
+        self.cube_tab.on_price(result)
+        place = self.asker
+        if place is None:
+            return
+        place.view.show(result, self.others, self.hint)
+        if place is self.popup and self.popup.open:
+            self.popup.refresh()
+
+    def quit(self):
+        self.save()
+        self.root.after_cancel(self.polling)
+        self.popup.close()
+        self.root.withdraw()
+        self.market.close()
+        self.root.destroy()
+
+
+class CubeTab:
+    """方塊計算。"""
+
+    def __init__(self, app):
+        self.app, self.cubes, self.waiting = app, Cubes(), None
+        s = {"cube": "奇幻方塊", "part": "武器", "level": "100", "now": "特殊", "least": "不限", "price": {}, "wants": [["敏捷 %", "9"]], **app.settings["cube"]}
+        tab = self.tab = ttk.Frame(app.tabs, padding=14)
+        app.tabs.add(tab, text="方塊計算")
+        self.prices = dict(s["price"])  # 每種方塊各記一個價格，單位是萬
+        self.vars = {k: tk.StringVar(value=s[k]) for k in ("cube", "part", "level", "now", "least")}
+        self.price = tk.StringVar(value=self.prices.get(s["cube"], ""))
+        grid = ttk.Frame(tab)
+        grid.pack(anchor="w")
+
+        def choice(row, col, label, name, values, width):
+            ttk.Label(grid, text=label).grid(row=row, column=col, sticky="e", padx=(0 if col == 0 else 16, 6), pady=3)
+            box = ttk.Combobox(grid, textvariable=self.vars[name], values=values, width=width, state="readonly" if name != "level" else "normal")
+            box.grid(row=row, column=col + 1, sticky="w")
+            return box
+
+        choice(0, 0, "方塊", "cube", self.cubes.cubes, 12)
+        choice(0, 2, "部位", "part", self.cubes.parts, 8)
+        choice(1, 0, "裝備等級", "level", self.cubes.levels, 12)
+        choice(1, 2, "現在的潛能", "now", self.cubes.grades, 8)
+        ttk.Label(tab, text="想洗到（三行加起來，全屬性也會算進去）", padding=(0, 12, 0, 2)).pack(anchor="w")
+        self.wants = []
+        for k in range(3):
+            line = ttk.Frame(tab)
+            line.pack(anchor="w", pady=2)
+            kind, least = (tk.StringVar(value=v) for v in (s["wants"][k] if k < len(s["wants"]) else ("", "")))
+            box = ttk.Combobox(line, textvariable=kind, width=22, state="readonly", height=20)
+            box.pack(side="left")
+            ttk.Label(line, text="至少").pack(side="left", padx=6)
+            ttk.Entry(line, textvariable=least, width=6, justify="right").pack(side="left")
+            most = ttk.Label(line, foreground=GRAY)
+            most.pack(side="left", padx=8)
+            self.wants.append((kind, least, box, most))
+        line = ttk.Frame(tab)
+        line.pack(anchor="w", pady=(8, 0))
+        ttk.Label(line, text="而且潛能等級至少要是").pack(side="left")
+        ttk.Combobox(line, textvariable=self.vars["least"], values=["不限", "稀有", "罕見"], width=6, state="readonly").pack(side="left", padx=6)
+        line = ttk.Frame(tab)
+        line.pack(anchor="w", pady=(8, 0))
+        ttk.Label(line, text="一顆方塊").pack(side="left")
+        ttk.Entry(line, textvariable=self.price, width=10, justify="right").pack(side="left", padx=6)
+        ttk.Label(line, text="萬楓幣").pack(side="left")
+        ttk.Button(line, text="查現在的最低價", command=self.fetch_price).pack(side="left", padx=10)
+        self.price_note = ttk.Label(tab, foreground=GRAY)
+        self.price_note.pack(anchor="w")
+        ttk.Separator(tab).pack(fill="x", pady=10)
+        self.out = ttk.Label(tab, justify="left", font=(FONT, 11), wraplength=round(440 * app.scale))
+        self.out.pack(anchor="w")
+        self.small = ttk.Label(tab, justify="left", foreground=GRAY, wraplength=round(440 * app.scale))
+        self.small.pack(anchor="w", pady=(8, 0))
+        self.last_cube = s["cube"]
+        for v in (*self.vars.values(), self.price, *(x for w in self.wants for x in w[:2])):
+            v.trace_add("write", lambda *_: self.update())
+        self.update()
+
+    def values(self):
+        return {**{k: v.get() for k, v in self.vars.items()}, "price": self.prices, "wants": [[w[0].get(), w[1].get()] for w in self.wants]}
+
+    def update(self):
+        cube, part = self.vars["cube"].get(), self.vars["part"].get()
+        if cube != self.last_cube:  # 換方塊時，價格也換成那種方塊的
+            self.last_cube = cube
+            self.price_note.config(text="")
+            self.price.set(self.prices.get(cube, ""))  # 會再進來這裡一次
+            return
+        self.prices[cube] = self.price.get()
+        try:
+            level = int(self.vars["level"].get())
+        except ValueError:
+            self.say("裝備等級要填數字。")
+            return
+        if not self.cubes.allows(cube, part):
+            self.say(f"{cube}不能用在{part}上。")
+            return
+        kinds = self.cubes.kinds(cube, part, level)
+        wants = []
+        for kind, least, box, most in self.wants:
+            box["values"] = ["", *kinds]
+            top = kinds.get(kind.get())
+            most.config(text="" if not kind.get() else f"最多 {top}" if top else "這個部位洗不到")
+            if kind.get():
+                n = least.get().strip().rstrip("%")
+                wants.append(Want(kind.get(), int(n) if n.isdigit() and int(n) > 0 else 1))
+        if not wants and self.vars["least"].get() == "不限":
+            self.say("選一種想要的潛能。")
+            return
+        least = self.vars["least"].get()
+        plan = self.cubes.plan(cube, part, level, self.vars["now"].get(), wants, "特殊" if least == "不限" else least)
+        self.report(cube, plan)
+
+    def say(self, text):
+        self.out.config(text=text)
+        self.small.config(text="")
+
+    def report(self, cube, plan):
+        if plan.mean == float("inf"):
+            self.say("這樣的組合洗不到，把數字調低一點。")
+            return
+        try:
+            price = float(self.price.get().replace(",", "")) * 10_000
+        except ValueError:
+            price = 0
+
+        def cost(n):
+            total = round(n * price)
+            return f"，約 {money(total) or f'{total:,}'} 楓幣" if price > 0 else ""
+
+        self.out.config(text=f"平均要 {plan.mean:,.0f} 顆{cost(plan.mean)}\n一半的人 {plan.half:,} 顆以內洗到{cost(plan.half)}\n九成的人 {plan.most:,} 顆以內洗到{cost(plan.most)}")
+        each = "　".join(f"{g} {self.percent(p)}" for g, p in plan.chance.items())
+        note = f"每洗一次就中的機率：{each}"
+        if cube == "奇幻方塊":
+            packs = -(-round(plan.mean) // UP_PRICE[2])
+            note += f"\n用 UP 買的話，平均約 {packs * UP_PRICE[1]:,} UP（{UP_PRICE[2]} 顆一組 {UP_PRICE[1]:,}）。"
+        if plan.chance.keys() != {"罕見"}:
+            note += "\n洗的時候會升等：特殊 → 稀有 6%，稀有 → 罕見 1.8%，已經算進去了。"
+        self.small.config(text=note)
+
+    @staticmethod
+    def percent(p):
+        if p <= 0:
+            return "0"
+        return f"{p:.2%}" if p >= 0.001 else f"約 {1 / p:,.0f} 分之 1"
+
+    def fetch_price(self):
+        """到官網交易所查這種方塊現在的最低價。"""
+        item = next((i for i in (self.app.names.items if self.app.names else []) if i.zh == self.vars["cube"].get()), None)
+        if item:
+            self.waiting = item
+            self.price_note.config(text="查詢中…")
+            self.app.asker = None
+            self.app.market.ask(item)
+
+    def on_price(self, result):
+        if result.item != self.waiting or (result.listed is None and not result.error):
+            return
+        self.waiting = None
+        if result.low:
+            self.price.set(f"{result.low / 10_000:g}")
+            self.price_note.config(text=f"官網交易所現在最低 {result.low:,}，上架 {result.listed:,} 件。")
+        else:
+            self.price_note.config(text=result.error or "官網交易所現在沒有人賣，請自己填。")
+
+
+if __name__ == "__main__":
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    # 同一個資料夾只能開一個（測試時會指定別的資料夾）
+    mutex = kernel32.CreateMutexW(None, False, "maple-price-check" + os.environ.get("PRICE_CHECK_HOME", "").replace("\\", "/"))
+    if ctypes.get_last_error() == 183:
+        tk.Tk().withdraw()
+        messagebox.showinfo(TITLE, f"{TITLE}已經開著了。")
+    else:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("maple-price-check")
+        App().root.mainloop()
