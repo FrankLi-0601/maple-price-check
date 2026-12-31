@@ -1,4 +1,6 @@
 """視窗的行為。視窗開在看不見的桌面，不會打擾正在玩的遊戲；不連官網，也不會真的占用快捷鍵。"""
+import json
+import shutil
 import threading
 import time
 import unittest
@@ -36,8 +38,11 @@ AREA = (0, 0, 50, 50)
 
 
 class Window(unittest.TestCase):
+    look = "深色"
+
     def setUp(self):
-        pc.SETTINGS.unlink(missing_ok=True)
+        pc.SETTINGS.write_text(json.dumps({"look": self.look}), "utf-8")
+        shutil.rmtree(pc.PICTURES, ignore_errors=True)
         for name in ("Hotkey", "Eyes", "Market"):
             p = mock.patch.object(pc, name, mock.Mock())
             p.start()
@@ -55,7 +60,13 @@ class Window(unittest.TestCase):
             pass
 
     def text(self, view=None):
-        return (view or self.popup.view).text.get("1.0", "end").replace("\u00a0", " ")
+        """畫面上的字，畫成圖的條件也算。"""
+        t = (view or self.popup.view).text
+        return "".join(f" {x.split('#')[0]}  " if kind == "image" else x for kind, x, _ in t.dump("1.0", "end", text=True, image=True)).replace("\u00a0", " ")
+
+    def pill(self, view, label):
+        """畫成圖的條件在哪裡。"""
+        return next((at for _, x, at in view.text.dump("1.0", "end", image=True) if x.startswith(label)), "")
 
     def press(self, where=(300, 300), seen=None):
         """按快捷鍵，認字的結果直接給它。"""
@@ -71,6 +82,7 @@ class Window(unittest.TestCase):
         at = t.search(label, "1.0")
         while at and not self.can_click(view, at) and (more := t.search(label, f"{at}+1c", "end")):  # 說明文字裡也可能有一樣的字
             at = more
+        at = self.pill(view, label.replace("\u00a0", " ").strip()) or at
         self.assertTrue(at, f"沒有「{label}」：{self.text(view)}")
         t.see(at)
         x, y, w, h = t.bbox(at)
@@ -81,7 +93,7 @@ class Window(unittest.TestCase):
 
     def can_click(self, view, where):
         """where 是位置，或畫面上的字。"""
-        at = where if where[0].isdigit() and "." in where else view.text.search(where, "1.0")
+        at = where if where[0].isdigit() and "." in where else self.pill(view, where.replace("\u00a0", " ").strip()) or view.text.search(where, "1.0")
         return any(n in view.does for n in view.text.tag_names(at))
 
     def ok(self, *items, cut=False, score=1.0):
@@ -109,6 +121,19 @@ class Window(unittest.TestCase):
         self.app.on_price(m.Result(BOOK, time.time(), 14, 100, done=True))
         self.click(self.popup.view, "[技能書]無雙劍舞 30")
         self.market.ask.assert_called_with(BOOK30, False)
+
+    def test_every_look(self):
+        """三種外觀都打得開，選了會記住，記錯的就用預設。"""
+        self.assertEqual(pc.DEFAULTS["look"], "可愛")
+        for look, back in (("淺色", "#ffffff"), ("可愛", "#fffaf4"), ("深色", "#24272f")):
+            self.app.look_box.set(look)
+            self.app.change_look()
+            self.app.quit()
+            self.app = pc.App()
+            self.assertEqual((self.app.settings["look"], self.app.view.text["bg"]), (look, back))
+        for bad in ('{"look": "紫色"}', '{"look": []}'):
+            pc.SETTINGS.write_text(bad, "utf-8")
+            self.assertNotIn("look", pc.App.read_settings())
 
     def test_press_again_closes(self):
         self.press(seen=self.ok(BOOK))
@@ -585,6 +610,31 @@ class Looking(unittest.TestCase):
         self.assertEqual(self.look([ok], False, 2), (ok, 1))
         self.assertEqual(self.look([none], True, 4, waiting=True), (none, 0))  # 已經又按了一次，不用再等
         self.assertEqual(self.look([ValueError()], True, 4)[0].state, "unsure")
+
+
+class Cute(Window):
+    """可愛的外觀：條件是畫成圖的，上面的測試全部再跑一次。"""
+    look = "可愛"
+
+    def test_cat_does_not_cover_words(self):
+        p, many = self.popup, tuple(kind(1000000 + n, n, "DEX+9%", "INT+12") for n in range(30))
+        self.press(seen=self.ok(GEAR.item))
+        self.app.on_price(GEAR._replace(variants=many))
+        self.assertTrue(p.cat.winfo_ismapped())
+        p.view.text.yview_moveto(0.5)
+        self.app.root.update()
+        self.assertFalse(p.cat.winfo_ismapped())
+        p.view.text.yview_moveto(0)
+        self.app.root.update()
+        self.assertTrue(p.cat.winfo_ismapped())
+
+    def test_pictures_do_not_pile_up(self):
+        v = self.popup.view
+        for _ in range(5):
+            self.press(seen=self.ok(GEAR.item))
+            self.app.on_price(GEAR)
+            self.press(seen=self.ok(BOOK))
+        self.assertEqual(v.pills, {})
 
 
 if __name__ == "__main__":

@@ -7,11 +7,9 @@ from tkinter import font as tkfont
 from tkinter import ttk
 
 from gear import ANY, GRADES, MAIN, POTENTIAL, STAT, amount, counts, kinds, ladder, lines, short, total
+import cute
+from look import C
 
-FONT = "Microsoft JhengHei UI"
-RED, GREEN, GRAY, BLUE = "#c62828", "#2e7d32", "#757575", "#1565c0"
-HOVER, LINE, CHIP = "#e8f0fe", "#dddddd", "#eef2f7"
-GRADE = {"特殊": "#1976d2", "稀有": "#7b1fa2", "罕見": "#b8860b"}
 HARD = "\u00a0"  # 不會在這裡換行的空格
 GAP = HARD + " "  # 兩項能力中間，放不下時從這裡換行
 STOPPED = "這裡還沒查完就改查別的了，按「重新整理」再查一次。"
@@ -50,11 +48,11 @@ class PriceView(ttk.Frame):
 
     def __init__(self, master, act, width=430, lines=24):
         super().__init__(master)
-        self.act, self.most = act, lines
+        self.act, self.most = act, lines and lines + 3 * C.cute  # 圓片比較高，多給一點
         k = self.scale = self.winfo_fpixels("1i") / 96
-        base = tkfont.Font(family=FONT, size=10)
-        self.text = t = tk.Text(self, font=base, wrap="word", bd=0, highlightthickness=0, padx=round(12 * k), pady=round(8 * k), cursor="arrow",
-                                bg="white", fg="#222222", width=round(width * k / base.measure("0")), height=3, spacing1=2, spacing3=2)
+        base = tkfont.Font(family=C.font, size=10)
+        self.text = t = tk.Text(self, font=base, wrap="word", bd=0, highlightthickness=0, padx=round(16 * k) if lines else 0, pady=round(12 * k), cursor="arrow",
+                                bg=C.card, fg=C.ink, width=round(width * k / base.measure("0")), height=3, spacing1=round(2 * k), spacing3=round(2 * k))
         self.bar = ttk.Scrollbar(self, command=t.yview)
         t.configure(yscrollcommand=self._scrolled)
         self.columnconfigure(0, weight=1)
@@ -62,32 +60,39 @@ class PriceView(ttk.Frame):
         t.grid(row=0, column=0, sticky="nsew")
         t.bindtags((str(t), str(self), "all"))  # 只拿來顯示，不用能打字和反白
         t.bind("<MouseWheel>", lambda e: t.yview_scroll(-e.delta // 40, "units"))
-        t.tag_configure("title", font=(FONT, 12, "bold"))
-        t.tag_configure("big", font=(FONT, 16, "bold"), foreground=RED)
-        t.tag_configure("bold", font=(FONT, 10, "bold"))
-        t.tag_configure("gray", foreground=GRAY)
-        t.tag_configure("red", foreground=RED)
-        t.tag_configure("small", font=(FONT, 9), foreground=GRAY)
-        t.tag_configure("link", foreground=BLUE)
-        t.tag_configure("hot", foreground=BLUE, font=(FONT, 10, "bold"))
-        t.tag_configure("rule", font=(FONT, 2), background=LINE, spacing1=0, spacing3=0)
-        for grade, colour in GRADE.items():
-            t.tag_configure(f"grade-{grade}", foreground=colour)
+        t.tag_configure("title", font=(C.font, 13, "bold"), rmargin=round((92 if C.cute and lines else 24) * k))  # 不要壓到右上角的 ✕ 和小貓
+        t.tag_configure("big", font=(C.font, 19, "bold"), foreground=C.price)
+        t.tag_configure("aside", rmargin=round((92 if C.cute and lines else 24) * k))
+        t.tag_configure("price", foreground=C.price)
+        t.tag_configure("up", foreground=C.up)
+        t.tag_configure("down", foreground=C.down)
+        t.tag_configure("bold", font=(C.font, 10, "bold"))
+        t.tag_configure("gray", foreground=C.soft)
+        t.tag_configure("red", foreground=C.bad)
+        t.tag_configure("small", font=(C.font, 9), foreground=C.soft)
+        t.tag_configure("link", foreground=C.link)
+        t.tag_configure("hot", foreground=C.accent, font=(C.font, 10, "bold"))
+        t.tag_configure("space", font=(C.font, -round(5 * k)), spacing1=0, spacing3=0)
+        t.tag_configure("rule", font=(C.font, -1), background=C.line, spacing1=0, spacing3=0)
+        for grade, colour in C.grades.items():
+            t.tag_configure(f"grade-{grade}", foreground=colour, font=(C.font, 10, "bold"))
         px = lambda *stops: [x if isinstance(x, str) else round(x * k) for x in stops]  # noqa: E731
         t.tag_configure("offers", tabs=px(100, "right", 112, 212, "right", 226, 400, "right"))
         t.tag_configure("variants", tabs=px(100, "right", 110, 198, "right", 208), lmargin2=round(34 * k))
         t.tag_configure("indent", lmargin1=round(34 * k), lmargin2=round(34 * k))
         t.tag_configure("gears", tabs=px(100, "right", 110, 176, 420, "right"))
         t.tag_configure("past", tabs=px(56, 236))
-        t.tag_configure("chips", tabs=px(36), lmargin2=round(36 * k), spacing1=3, spacing2=4, spacing3=3)
-        for name, back, front in (("chip", CHIP, BLUE), ("chip-on", BLUE, "white"), ("chip-off", CHIP, "#b5b5b5")):
-            t.tag_configure(name, background=back, foreground=front, lmargincolor="white")  # 換行時左邊的空白不要跟著上色
-        self.base, self.room = base, round((width - 208 - 14) * k)  # 第一行後面還放得下多寬的字
+        t.tag_configure("chips", tabs=px(36), lmargin2=round(36 * k), spacing1=round(3 * k), spacing2=round(5 * k), spacing3=round(3 * k))
+        for name, back, front in (("chip", C.chip, C.ink), ("chip-on", C.accent, C.on), ("chip-off", C.card, C.off)):
+            t.tag_configure(name, background=back, foreground=front, lmargincolor=C.card)  # 換行時左邊的空白不要跟著上色
+        self.base, self.room = base, round((width - 208 - 22) * k)  # 第一行後面還放得下多寬的字
         # 所有連結共用一個處理，不要每次重畫都新增一批，開久了才不會越來越占記憶體
         t.bind("<Button-1>", lambda e: self._press(e.x, e.y))
         t.bind("<Motion>", lambda e: self._hover(self._link_at(e.x, e.y)))
         t.bind("<Leave>", lambda e: self._hover(None))
+        self.moved = None  # 捲動時要告訴誰
         self.does, self.over = {}, None  # 連結的名字 → 要做的事；滑鼠現在在哪個連結上
+        self.pills = {}  # 可愛外觀的圓片，畫過的留著重用
         self.wide = False  # 要不要列出比較少用的條件
         self.job = ""  # 找裝備時只看哪個職業能穿的
         self.start(None)
@@ -97,6 +102,7 @@ class PriceView(ttk.Frame):
 
         r 是還沒有內容的 Result 或 Found；others 是「不是這個？」要列的道具；came 是從哪一份找裝備的清單點進來的。
         """
+        self.pills.clear()  # 上一樣東西的圓片不留，開久了才不會越來越占記憶體
         self.now = r if r is not None and hasattr(r, "item") else None
         self.list = r if r is not None and self.now is None else stop(came)  # 找裝備的清單
         self.sets = {}  # 跟官網要過的每一份裝備清單：條件 → Result
@@ -194,6 +200,15 @@ class PriceView(ttk.Frame):
         name = f"chip{len(self.does)}"
         if not off:
             self.does[name] = do
+        if C.cute:
+            if (label, on, off) not in self.pills:
+                fill, ink, edge = (C.accent, C.on, C.accent) if on else (C.card, C.off, C.line) if off else (C.chip, C.ink, C.edge)
+                self.pills[label, on, off] = cute.photo(self, cute.pill(label, round(12.5 * self.scale), fill, ink, edge, self.scale))
+            at = self.text.index("end-1c")
+            self.text.image_create("end", image=self.pills[label, on, off], padx=round(2 * self.scale), pady=round(1 * self.scale), name=label)
+            for tag in ("chips", *(() if off else (name,))):
+                self.text.tag_add(tag, at)
+            return
         text = f"{HARD}{label}{HARD}".replace(" ", HARD)
         self.text.insert("end", text, ("chips", "chip-on" if on else "chip-off" if off else "chip", *(() if off else (name,))))
         self.text.insert("end", " ", ("chips",))
@@ -212,12 +227,12 @@ class PriceView(ttk.Frame):
         if self.over in self.does and self.over.startswith("row"):
             self.text.tag_configure(self.over, background="")
         if name and name.startswith("row"):  # 清單的整列都可以點，標出來
-            self.text.tag_configure(name, background=HOVER)
+            self.text.tag_configure(name, background=C.hover)
         self.text.configure(cursor="hand2" if name else "arrow")
         self.over = name
 
     def _rule(self):
-        self._put(("\n", "rule"))
+        self._put(("\n", "space"), ("\n", "rule"), ("\n", "space"))
 
     def _start(self, key, back=False):
         if self.shown is not None:
@@ -248,12 +263,14 @@ class PriceView(ttk.Frame):
         t.update_idletasks()
         size = t.count("1.0", "end", "update", "ypixels")
         size = size[0] if isinstance(size, tuple) else size or 0
-        line = self.base.metrics("linespace") + 4
+        line = self.base.metrics("linespace") + 2 * round(2 * self.scale)
         t.configure(height=max(2, min(self.most, -(-size // line))))
 
     def _scrolled(self, first, last):
         """內容放得下就不用捲軸。"""
         self.bar.set(first, last)
+        if self.moved:
+            self.moved(float(first))
         if float(first) <= 0 and float(last) >= 1:
             self.bar.grid_remove()
         else:
@@ -265,9 +282,9 @@ class PriceView(ttk.Frame):
         """一段話，下面列出可以點的道具。"""
         self.start(None)
         self._start(("message", title, body))
-        self._put((title + "\n", "bold"))
+        self._put((title + "\n", "bold", "aside"))
         if body:
-            self._put((body + "\n", "gray"))
+            self._put((body + "\n", "gray", "aside"))
         self._choices(choices)
         if typed is not None:
             self._link("自己打字找", lambda: self.act["type"](typed))
@@ -323,7 +340,7 @@ class PriceView(ttk.Frame):
         self._title(r)
         self._link("← 回到清單\n", self.act["back"])
         self._one(r.variant)
-        self._put(("最低 ", "gray"), (f"{r.variant.low:,}", "big"), (f"  {money(r.variant.low)}" if money(r.variant.low) else "", "red"),
+        self._put(("最低 ", "gray", "aside"), (f"{r.variant.low:,}", "big"), (f"  {money(r.variant.low)}" if money(r.variant.low) else "", "price"),
                   (f"　上架 {r.variant.count:,} 件\n", "gray"))
         if r.error:
             self._put((r.error + "\n", "red"))
@@ -342,7 +359,7 @@ class PriceView(ttk.Frame):
         elif r.low is not None:
             odd = odd_ones(r.offers)
             low = r.offers[odd].price if odd else r.low  # 有人標錯價時，寫行情用得上的那個
-            self._put(("最低 ", "gray"), (f"{low:,}", "big"), (f"  {money(low)}" if money(low) else "", "red"),
+            self._put(("最低 ", "gray", "aside"), (f"{low:,}", "big"), (f"  {money(low)}" if money(low) else "", "price"),
                       (f"　{'符合條件的' if r.only != ANY else '上架'} {r.listed:,} 件\n", "gray"))
             if odd:
                 self._put((f"另外有 {odd} 個特別便宜的（{r.low:,} 起），通常是標錯或只剩零頭。\n", "small"))
@@ -362,7 +379,7 @@ class PriceView(ttk.Frame):
                           (f"　{p.trades:,} 筆", "past", "gray"))
                 if p.change:
                     up = not p.change.startswith("-")
-                    self._put((f"　{'▲' if up else '▼'}{p.change.lstrip('+-')}", "past", "gray"))
+                    self._put((f"　{'▲' if up else '▼'}{p.change.lstrip('+-')}", "past", "up" if up else "down"))
                 self._put("\n")
             else:
                 self._put(("沒有成交\n" if p.trades == 0 else "官網太忙，沒有拿到，等一下再重新整理\n", "past", "gray"))
@@ -560,6 +577,8 @@ class PriceView(ttk.Frame):
             self._put((v.grade + GAP, *row, "indent", f"grade-{v.grade}"))
             self._words(v, POTENTIAL, *row, "indent")
             self._put(("\n", *row, "indent"))
+        if v.grade or not one_line:
+            self._put(("\n", "space"))  # 一種占好幾行時，中間空一點才分得開
 
     # ------------------------------------------------------------ 找裝備
 

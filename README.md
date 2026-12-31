@@ -35,6 +35,10 @@
 - 裝備本身的能力和可升級次數，在「更多條件」裡。
 - 點最下面的「其他鞋子也找」，會用同樣的條件找別的鞋子。也可以到「找裝備」那一頁，自己選分類和條件。
 
+## 外觀
+
+有可愛、深色、淺色三種，到「設定」換，下次打開就會變。
+
 ## 看價格時要注意
 
 - 有人標錯價，或只剩零頭很便宜時，會跳過它寫下一個價格，並在底下註明。
@@ -82,8 +86,9 @@ py -m PyInstaller MaplePriceCheck.spec --noconfirm
 | `gear.py` | 裝備的條件：看懂每一行能力、照條件挑、換成官網的寫法 |
 | `cube.py` | 方塊機率 |
 | `view.py` | 價格的畫面 |
+| `look.py`、`cute.py` | 三種外觀的顏色，可愛外觀的圓角和小貓 |
 | `updater.py` | 檢查和安裝新版 |
-| `assets\` | 道具名單、潛能機率表、認字的模型、圖示 |
+| `assets\` | 道具名單、潛能機率表、認字的模型、圓體字、圖示 |
 
 - **官網有新道具時**：`py tools\read_names.py`，更新 `assets\names.json`。
 - **官方改了潛能機率時**：`py tools\read_cube_table.py`，再用 `py tools\check_cube_table.py` 換一種讀法核對。這兩個和上面那個都只有維護時用，`read_` 開頭的另外要 `pip install playwright`。
@@ -92,4 +97,4 @@ py -m PyInstaller MaplePriceCheck.spec --noconfirm
 - **真的遊戲截圖**（`tests\samples\box*`）只留在作者的電腦，沒有放上來。沒有截圖時，用到它們的測試會自動略過。
 - **發布新版**：改 `updater.py` 的 `VERSION`，打包，再建立同版號的 Release（例如 `v0.3.0`）並附上 exe。大家的工具看的是 Release，發布出去就會提示他們更新。
 
-認字用的是 PaddleOCR 的 PP-OCRv6 模型（Apache License 2.0，授權內容在 `assets\reader-license.txt`）。這是玩家自製的工具，和 Nexon、Toben Studio 無關。
+認字用的是 PaddleOCR 的 PP-OCRv6 模型（Apache License 2.0，授權內容在 `assets\reader-license.txt`）。可愛外觀的字體是 justfont 的粉圓體（SIL Open Font License 1.1，`assets\round-license.txt`）。這是玩家自製的工具，和 Nexon、Toben Studio 無關。

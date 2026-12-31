@@ -26,19 +26,21 @@ import updater
 from cube import Cubes, Want
 from gear import ANY, CATS, CODES, GRADES, POTENTIAL, Filter, top
 from market import Found, Market, Result, address
-from view import FONT, GRAY, RED, PriceView, money
+import cute
+from look import THEMES, C, dress, title_bar
+from view import PriceView, money
 
 TITLE = "楓之谷查價"
 HOME = Path(os.environ.get("PRICE_CHECK_HOME") or Path(os.environ["LOCALAPPDATA"]) / "maple-price-check")
 SETTINGS = HOME / "settings.json"
 PICTURES = HOME / "pictures"
-DEFAULTS = {"hotkey": "F9", "keep": True, "cube": {}, "find": {}}
+PAD = (18, 14)  # 分頁裡面四周留的空白
+DEFAULTS = {"hotkey": "F9", "keep": True, "cube": {}, "find": {}, "look": "可愛"}
 KEEP_PICTURES = 20  # 看不懂的畫面最多留幾張
 SIGHT = 1000  # 抓滑鼠上下左右這麼遠的畫面，說明框不會比這更大
 # F12 是 Windows 留給除錯工具的，不能用
 KEYS = {**{f"F{n}": 0x6F + n for n in range(1, 12)}, "`（數字 1 左邊）": 0xC0, "Pause": 0x13, "Scroll Lock": 0x91}
 UP_PRICE = (990, 9900, 11)  # 奇幻方塊用 UP 買：一顆、一組、一組幾顆
-GOLD = "#fff3cd"
 CHECK_AGAIN = 6 * 3600  # 秒。開著不關時，隔這麼久看一次有沒有新版
 RETRY = 300  # 秒。檢查失敗（例如剛好斷線）時，隔這麼久再試
 
@@ -151,17 +153,25 @@ class Popup:
 
     def __init__(self, app):
         self.app = app
-        w = self.win = tk.Toplevel(app.root, bg="#888888")
+        w = self.win = tk.Toplevel(app.root, bg=C.edge)
         w.withdraw()
         w.overrideredirect(True)
         w.attributes("-topmost", True)
-        frame = tk.Frame(w, bg="white")
-        frame.pack(padx=1, pady=1)
-        tk.Button(frame, text="✕", bd=0, bg="white", fg=GRAY, activebackground="#eeeeee", font=(FONT, 11), takefocus=0,
-                  command=self.close).place(relx=1.0, x=-20, y=2, anchor="ne")
+        tk.Frame(w, bg=C.accent, height=round(3 * app.scale)).pack(fill="x")
+        frame = tk.Frame(w, bg=C.card)
+        frame.pack(padx=1, pady=(0, 1))
+        tk.Button(frame, text="✕", bd=0, bg=C.card, fg=C.soft, activebackground=C.hover, activeforeground=C.ink, font=(C.font, 11), takefocus=0,
+                  command=self.close).place(relx=1.0, x=-round(14 * app.scale), y=round(8 * app.scale), anchor="ne")
         self.view = PriceView(frame, app.actions(self))
         self.view.pack()
         frame.winfo_children()[0].lift()
+        if C.cute:
+            k = app.scale
+            self.cats = {m: cute.photo(w, cute.cat(round(58 * k), m)) for m in ("happy", "look", "sad")}
+            self.cat = tk.Label(frame, bg=C.card, bd=0, image=self.cats["happy"])
+            self.view.moved = lambda first: (self.cat.place_forget() if first > 0 else
+                                             self.cat.place(relx=1.0, x=-round(38 * k), y=round(6 * k), anchor="ne"))  # 往下捲時躲起來，不要擋到字
+            self.view.moved(0)
         w.update_idletasks()
         self.hwnd = int(w.wm_frame(), 16)
         style = user32.GetWindowLongPtrW(self.hwnd, -20)
@@ -210,6 +220,10 @@ class Popup:
         self.view.fit()
         self.win.update_idletasks()
         self.place()
+        if C.cute:
+            now = self.view.detail or self.view.now or self.view.list
+            self.cat.config(image=self.cats["sad" if not self.view.good else "happy" if now.done else "look"])
+            cute.shape(self.win, round(16 * self.app.scale))
 
 
 class App:
@@ -224,15 +238,20 @@ class App:
         icon = eyes.ASSETS / "icon.ico"
         if icon.exists():
             r.iconbitmap(default=str(icon))
-        r.option_add("*Font", (FONT, 10))
-        ttk.Style().configure(".", font=(FONT, 10))
         r.protocol("WM_DELETE_WINDOW", self.quit)
         self.scale = r.winfo_fpixels("1i") / 96
-        self.update_bar = tk.Label(r, bg=GOLD, anchor="w", justify="left", padx=14, pady=8, wraplength=round(440 * self.scale))
-        self.status = ttk.Label(r, text="正在準備…", padding=(14, 10, 14, 4), font=(FONT, 10, "bold"))
+        dress(r, self.settings["look"], self.scale)
+        self.update_bar = tk.Label(r, bg=C.tip, fg=C.tip_ink, anchor="w", justify="left", padx=14, pady=8, wraplength=round(440 * self.scale))
+        self.status = ttk.Label(r, text="正在準備…", style="Status.TLabel", padding=(16, 12, 16, 8), font=(C.font, 10, "bold"))
         self.status.pack(anchor="w")
+        if C.cute:
+            self.face = cute.photo(r, cute.cat(round(62 * self.scale)))
+            self.cat = tk.Label(r, image=self.face, bg=C.page, bd=0)
         self.tabs = ttk.Notebook(r)
-        self.tabs.pack(fill="both", expand=True, padx=10, pady=(4, 10))
+        self.tabs.pack(fill="both", expand=True, padx=0, pady=0)
+        if C.cute:  # 坐在分頁那一排的右邊
+            self.cat.place(in_=self.tabs, relx=1.0, x=-round(16 * self.scale), y=round(30 * self.scale), anchor="se")
+            self.cat.lift()
         self.make_search()
         self.find_tab = FindTab(self)
         self.cube_tab = CubeTab(self)
@@ -242,6 +261,7 @@ class App:
         r.geometry(f"{round(500 * self.scale)}x{round(640 * self.scale)}")
         r.minsize(round(470 * self.scale), round(420 * self.scale))
 
+        title_bar(r)
         self.market = Market(HOME / "browser", lambda result: self.tell("price", result))
         self.eyes = Eyes(self.tell)
         self.hotkey = Hotkey(self.tell)
@@ -259,7 +279,7 @@ class App:
         if not isinstance(s, dict):
             return {}
         # 檔案被改壞的部分就用預設值，不要讓工具打不開
-        good = {"hotkey": lambda v: isinstance(v, str) and v in KEYS, "keep": lambda v: isinstance(v, bool),
+        good = {"hotkey": lambda v: isinstance(v, str) and v in KEYS, "keep": lambda v: isinstance(v, bool), "look": lambda v: isinstance(v, str) and v in THEMES,
                 "cube": lambda v: isinstance(v, dict), "find": lambda v: isinstance(v, dict)}
         return {k: v for k, v in s.items() if k in good and good[k](v)}
 
@@ -279,7 +299,7 @@ class App:
     # ------------------------------------------------------------ 畫面
 
     def make_search(self):
-        tab = self.search_tab = ttk.Frame(self.tabs, padding=10)
+        tab = self.search_tab = ttk.Frame(self.tabs, padding=PAD)
         self.tabs.add(tab, text="查價")
         line = ttk.Frame(tab)
         line.pack(fill="x")
@@ -290,7 +310,8 @@ class App:
         self.typed.trace_add("write", lambda *_: self.suggest())
         self.entry.bind("<Return>", lambda e: self.pick_first())
         self.entry.bind("<Down>", lambda e: (self.found.focus_set(), self.found.selection_set(0)) if self.found_items else None)
-        self.found = tk.Listbox(tab, height=8, activestyle="none", exportselection=False, relief="solid", bd=1, highlightthickness=0)
+        self.found = tk.Listbox(tab, height=8, activestyle="none", exportselection=False, relief="flat", bd=0, highlightthickness=1,
+                                bg=C.field, fg=C.ink, selectbackground=C.accent, selectforeground=C.on, highlightbackground=C.edge, highlightcolor=C.accent)
         self.found_items = []
         self.found.bind("<ButtonRelease-1>", lambda e: self.pick_found())
         self.found.bind("<Return>", lambda e: self.pick_found())
@@ -299,27 +320,32 @@ class App:
         self.view.message("還沒查東西", "到遊戲裡把滑鼠移到道具上，等說明跳出來，按快捷鍵就會在旁邊顯示價格。\n也可以在上面打道具名稱，打一部分就好。", typed=None)
 
     def make_settings(self):
-        tab = ttk.Frame(self.tabs, padding=14)
+        tab = ttk.Frame(self.tabs, padding=PAD)
         self.tabs.add(tab, text="設定")
         line = ttk.Frame(tab)
         line.pack(anchor="w")
+        ttk.Label(line, text="外觀").pack(side="left")
+        self.look_box = ttk.Combobox(line, values=list(THEMES), state="readonly", width=6)
+        self.look_box.set(self.settings["look"])
+        self.look_box.pack(side="left", padx=(8, 20))
+        self.look_box.bind("<<ComboboxSelected>>", lambda e: self.change_look())
         ttk.Label(line, text="查價的快捷鍵").pack(side="left")
         self.key_box = ttk.Combobox(line, values=list(KEYS), state="readonly", width=16)
         self.key_box.set(self.settings["hotkey"])
         self.key_box.pack(side="left", padx=8)
         self.key_box.bind("<<ComboboxSelected>>", lambda e: self.change_key())
-        self.key_note = ttk.Label(tab, text="挑一個遊戲裡沒有用到的鍵。", foreground=GRAY)
+        self.key_note = ttk.Label(tab, text="挑一個遊戲裡沒有用到的鍵。", foreground=C.soft)
         self.key_note.pack(anchor="w", pady=(4, 14))
         self.keep_var = tk.BooleanVar(value=self.settings["keep"])
-        ttk.Checkbutton(tab, text=f"看不懂的畫面留下來（最多 {KEEP_PICTURES} 張，只存在這台電腦）", variable=self.keep_var,
+        tk.Checkbutton(tab, bg=C.card, fg=C.ink, selectcolor=C.field, activebackground=C.card, activeforeground=C.ink, bd=0, highlightthickness=0, text=f"看不懂的畫面留下來（最多 {KEEP_PICTURES} 張，只存在這台電腦）", variable=self.keep_var,
                         command=self.change_keep).pack(anchor="w")
         ttk.Button(tab, text="打開存圖的資料夾", command=self.open_pictures).pack(anchor="w", pady=(4, 14))
-        self.about = ttk.Label(tab, justify="left", foreground=GRAY, wraplength=round(430 * self.scale))
+        self.about = ttk.Label(tab, justify="left", foreground=C.soft, wraplength=round(430 * self.scale))
         self.about.pack(anchor="w")
         self.about.config(text="價格來自官網交易所，你要查的時候才會去問。方塊機率來自官網公布的潛能機率表"
                                f"（{self.cube_tab.cubes.date} 版）。\n\n這個工具只看螢幕，不讀遊戲的記憶體，也不會幫你按任何鍵。"
                                "不過官方的規定是不能用「非授權程式」，沒有寫明哪些算，用不用請自己決定。"
-                               "\n\n認字用的是 PaddleOCR 的 PP-OCRv6 模型（Apache License 2.0）。")
+                               "\n\n認字用的是 PaddleOCR 的 PP-OCRv6 模型（Apache License 2.0），可愛外觀的字是 justfont 的粉圓體（SIL Open Font License 1.1）。")
 
     def say(self, text, colour=""):
         self.status.config(text=text, foreground=colour)
@@ -485,6 +511,11 @@ class App:
         self.hotkey.use(self.settings["hotkey"])
         self.save()
 
+    def change_look(self):
+        self.settings["look"] = self.look_box.get()
+        self.save()
+        self.key_note.config(text="下次打開工具時，就會換成新的外觀。")
+
     def change_keep(self):
         self.settings["keep"] = self.keep_var.get()
         self.save()
@@ -524,7 +555,7 @@ class App:
         self.tell_ready()
 
     def on_broken(self, why):
-        self.say(f"認字的檔案打不開，只能打字查價。（{why}）", RED)
+        self.say(f"認字的檔案打不開，只能打字查價。（{why}）", C.bad)
         self.names = eyes.Names.load(eyes.ASSETS / "names.json")
 
     def on_hotkey(self, ok):
@@ -538,7 +569,7 @@ class App:
         if self.key_ok:
             self.say(f"滑鼠指著遊戲裡的道具，按 {key} 查價")
         else:
-            self.say(f"{key} 被別的程式占用了，請到「設定」換一個", RED)
+            self.say(f"{key} 被別的程式占用了，請到「設定」換一個", C.bad)
 
     def on_price(self, result):
         place, found = self.asker, isinstance(result, Found)
@@ -597,7 +628,7 @@ class FindTab:
         self.app = app
         self.kinds = {"": None, **{f"{where} {name}": (where, name) for where, names in CODES.items() for name in names}}
         s = {"part": "鞋子", "grade": "不限", "wants": [[f"{POTENTIAL} DEX%", "9"]], **app.settings["find"]}
-        tab = ttk.Frame(app.tabs, padding=10)
+        tab = ttk.Frame(app.tabs, padding=PAD)
         app.tabs.add(tab, text="找裝備")
         line = ttk.Frame(tab)
         line.pack(fill="x")
@@ -605,11 +636,11 @@ class FindTab:
         for label, var, values, width in (("分類", self.part, list(CATS), 10), ("潛能等級", self.grade, ["不限", *GRADES], 7)):
             ttk.Label(line, text=label).pack(side="left")
             ttk.Combobox(line, textvariable=var, values=values, width=width, state="readonly", height=20).pack(side="left", padx=(6, 16))
-        ttk.Button(line, text="找", width=8, command=self.go).pack(side="left")
+        ttk.Button(line, text="找", width=6, style="Main.TButton", command=self.go).pack(side="left")
         self.wants = []
         for k in range(3):
             line = ttk.Frame(tab)
-            line.pack(fill="x", pady=(6 if k == 0 else 2, 0))
+            line.pack(fill="x", pady=(12 if k == 0 else 7, 0))
             kind, least = (tk.StringVar(value=v) for v in (s["wants"][k] if k < len(s["wants"]) else ("", "")))
             ttk.Label(line, text="要有" if k == 0 else "還要有").pack(side="left")
             ttk.Combobox(line, textvariable=kind, values=list(self.kinds), width=20, state="readonly", height=20).pack(side="left", padx=6)
@@ -650,7 +681,7 @@ class CubeTab:
     def __init__(self, app):
         self.app, self.cubes, self.waiting = app, Cubes(), None
         s = {"cube": "奇幻方塊", "part": "武器", "level": "100", "now": "特殊", "least": "不限", "price": {}, "wants": [["敏捷 %", "9"]], **app.settings["cube"]}
-        tab = self.tab = ttk.Frame(app.tabs, padding=14)
+        tab = self.tab = ttk.Frame(app.tabs, padding=PAD)
         app.tabs.add(tab, text="方塊計算")
         self.prices = dict(s["price"])  # 每種方塊各記一個價格，單位是萬
         self.vars = {k: tk.StringVar(value=s[k]) for k in ("cube", "part", "level", "now", "least")}
@@ -659,9 +690,9 @@ class CubeTab:
         grid.pack(anchor="w")
 
         def choice(row, col, label, name, values, width):
-            ttk.Label(grid, text=label).grid(row=row, column=col, sticky="e", padx=(0 if col == 0 else 16, 6), pady=3)
+            ttk.Label(grid, text=label).grid(row=row, column=col, sticky="e", padx=(0 if col == 0 else 16, 6), pady=5)
             box = ttk.Combobox(grid, textvariable=self.vars[name], values=values, width=width, state="readonly" if name != "level" else "normal")
-            box.grid(row=row, column=col + 1, sticky="w")
+            box.grid(row=row, column=col + 1, sticky="w", pady=round(3 * app.scale))
             return box
 
         choice(0, 0, "方塊", "cube", self.cubes.cubes, 12)
@@ -672,13 +703,13 @@ class CubeTab:
         self.wants = []
         for k in range(3):
             line = ttk.Frame(tab)
-            line.pack(anchor="w", pady=2)
+            line.pack(anchor="w", pady=4)
             kind, least = (tk.StringVar(value=v) for v in (s["wants"][k] if k < len(s["wants"]) else ("", "")))
             box = ttk.Combobox(line, textvariable=kind, width=22, state="readonly", height=20)
             box.pack(side="left")
             ttk.Label(line, text="至少").pack(side="left", padx=6)
             ttk.Entry(line, textvariable=least, width=6, justify="right").pack(side="left")
-            most = ttk.Label(line, foreground=GRAY)
+            most = ttk.Label(line, foreground=C.soft)
             most.pack(side="left", padx=8)
             self.wants.append((kind, least, box, most))
         line = ttk.Frame(tab)
@@ -691,12 +722,12 @@ class CubeTab:
         ttk.Entry(line, textvariable=self.price, width=10, justify="right").pack(side="left", padx=6)
         ttk.Label(line, text="萬楓幣").pack(side="left")
         ttk.Button(line, text="查現在的最低價", command=self.fetch_price).pack(side="left", padx=10)
-        self.price_note = ttk.Label(tab, foreground=GRAY)
+        self.price_note = ttk.Label(tab, foreground=C.soft)
         self.price_note.pack(anchor="w")
-        ttk.Separator(tab).pack(fill="x", pady=10)
-        self.out = ttk.Label(tab, justify="left", font=(FONT, 11), wraplength=round(440 * app.scale))
+        tk.Frame(tab, bg=C.line, height=round(1.5 * app.scale)).pack(fill="x", pady=10)
+        self.out = ttk.Label(tab, justify="left", font=(C.font, 11), wraplength=round(440 * app.scale))
         self.out.pack(anchor="w")
-        self.small = ttk.Label(tab, justify="left", foreground=GRAY, wraplength=round(440 * app.scale))
+        self.small = ttk.Label(tab, justify="left", foreground=C.soft, wraplength=round(440 * app.scale))
         self.small.pack(anchor="w", pady=(8, 0))
         self.last_cube = s["cube"]
         for v in (*self.vars.values(), self.price, *(x for w in self.wants for x in w[:2])):
