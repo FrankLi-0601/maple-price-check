@@ -13,7 +13,6 @@ import webbrowser
 from ctypes import wintypes
 from pathlib import Path
 from tkinter import messagebox, ttk
-from urllib.parse import quote
 
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -25,14 +24,15 @@ from PIL import Image
 import game_eyes as eyes
 import updater
 from cube import Cubes, Want
-from market import SITE, Market, Result
+from gear import ANY, CATS, CODES, GRADES, POTENTIAL, Filter, top
+from market import Found, Market, Result, address
 from view import FONT, GRAY, RED, PriceView, money
 
 TITLE = "楓之谷查價"
 HOME = Path(os.environ.get("PRICE_CHECK_HOME") or Path(os.environ["LOCALAPPDATA"]) / "maple-price-check")
 SETTINGS = HOME / "settings.json"
 PICTURES = HOME / "pictures"
-DEFAULTS = {"hotkey": "F9", "keep": True, "cube": {}}
+DEFAULTS = {"hotkey": "F9", "keep": True, "cube": {}, "find": {}}
 KEEP_PICTURES = 20  # 看不懂的畫面最多留幾張
 SIGHT = 1000  # 抓滑鼠上下左右這麼遠的畫面，說明框不會比這更大
 # F12 是 Windows 留給除錯工具的，不能用
@@ -166,11 +166,11 @@ class Popup:
         self.hwnd = int(w.wm_frame(), 16)
         style = user32.GetWindowLongPtrW(self.hwnd, -20)
         user32.SetWindowLongPtrW(self.hwnd, -20, style | 0x08000000 | 0x80)  # 不要變成使用中的視窗、不要出現在工作列
-        self.open, self.spot, self.box, self.timer = False, None, None, None
+        self.open, self.spot, self.box, self.timer, self.top = False, None, None, None, None
 
     def show(self, where, box=None, seconds=None):
         """where 是滑鼠的位置；box 是說明框在螢幕上的範圍，跳在它旁邊才不會蓋住。"""
-        self.spot, self.box = where, box or (where[0] - 10, where[1] - 10, where[0] + 24, where[1] + 24)
+        self.spot, self.box, self.top = where, box or (where[0] - 10, where[1] - 10, where[0] + 24, where[1] + 24), None
         if not self.open:
             self.win.geometry("+-9000+-9000")  # 先在螢幕外面排好，量出高度，才不會閃一下
             self.win.deiconify()
@@ -189,8 +189,9 @@ class Popup:
             x = self.box[0] - 8 - w  # 右邊放不下就放左邊
         if x < left:
             x = max(left, right - w)
-        y = max(top, min(self.box[1], bottom - h))
-        self.win.geometry(f"+{x}+{y}")
+        # 一開始跟道具一樣高，之後內容變長變短都留在原地，放不下才往上移，不然會點錯條件
+        self.top = max(top, min(self.box[1] if self.top is None else self.top, bottom - h))
+        self.win.geometry(f"+{x}+{self.top}")
 
     def has(self, x, y):
         w = self.win
@@ -216,7 +217,7 @@ class App:
         self.settings = {**DEFAULTS, **self.read_settings()}
         self.events = queue.Queue()
         self.next = None  # 更新好的 exe，關掉這個之後要開的
-        self.names, self.asker, self.others, self.hint, self.pressed, self.closing = None, None, (), "", None, False
+        self.names, self.asker, self.pressed, self.closing = None, None, None, False
 
         r = self.root = tk.Tk()
         r.title(f"{TITLE} {updater.VERSION}")
@@ -233,6 +234,7 @@ class App:
         self.tabs = ttk.Notebook(r)
         self.tabs.pack(fill="both", expand=True, padx=10, pady=(4, 10))
         self.make_search()
+        self.find_tab = FindTab(self)
         self.cube_tab = CubeTab(self)
         self.make_settings()
         self.popup = Popup(self)
@@ -257,19 +259,22 @@ class App:
         if not isinstance(s, dict):
             return {}
         # 檔案被改壞的部分就用預設值，不要讓工具打不開
-        good = {"hotkey": lambda v: isinstance(v, str) and v in KEYS, "keep": lambda v: isinstance(v, bool), "cube": lambda v: isinstance(v, dict)}
+        good = {"hotkey": lambda v: isinstance(v, str) and v in KEYS, "keep": lambda v: isinstance(v, bool),
+                "cube": lambda v: isinstance(v, dict), "find": lambda v: isinstance(v, dict)}
         return {k: v for k, v in s.items() if k in good and good[k](v)}
 
     def save(self):
-        self.settings["cube"] = self.cube_tab.values()
+        self.settings["cube"], self.settings["find"] = self.cube_tab.values(), self.find_tab.values()
         HOME.mkdir(parents=True, exist_ok=True)
         SETTINGS.write_text(json.dumps(self.settings, ensure_ascii=False, indent=1), "utf-8")
 
     def actions(self, place):
-        """價格畫面上的連結要做的事。place 是哪一個畫面（小視窗或主視窗）。"""
+        """價格畫面上的連結要做的事。place 是哪一個畫面（小視窗、主視窗或找裝備的分頁）。"""
         return {"variant": lambda r, v: self.ask_variant(place, r, v), "back": lambda: self.back(place),
                 "again": lambda r: self.again(place, r), "site": self.open_site, "pick": lambda item: self.ask(place, item),
-                "type": self.type_name}
+                "type": self.type_name, "narrow": lambda r, only: self.narrow(place, r, only),
+                "find": lambda part, only, fresh=False: self.find(place, part, only, fresh),
+                "gear": lambda gear, found: self.ask(place, gear.item, found=found), "drawn": lambda: self.settle(place)}
 
     # ------------------------------------------------------------ 畫面
 
@@ -311,7 +316,7 @@ class App:
         ttk.Button(tab, text="打開存圖的資料夾", command=self.open_pictures).pack(anchor="w", pady=(4, 14))
         self.about = ttk.Label(tab, justify="left", foreground=GRAY, wraplength=round(430 * self.scale))
         self.about.pack(anchor="w")
-        self.about.config(text="價格來自官網交易所，每次只查你指定的那一樣。方塊機率來自官網公布的潛能機率表"
+        self.about.config(text="價格來自官網交易所，你要查的時候才會去問。方塊機率來自官網公布的潛能機率表"
                                f"（{self.cube_tab.cubes.date} 版）。\n\n這個工具只看螢幕，不讀遊戲的記憶體，也不會幫你按任何鍵。"
                                "不過官方的規定是不能用「非授權程式」，沒有寫明哪些算，用不用請自己決定。"
                                "\n\n認字用的是 PaddleOCR 的 PP-OCRv6 模型（Apache License 2.0）。")
@@ -321,39 +326,64 @@ class App:
 
     # ------------------------------------------------------------ 查價
 
-    def ask(self, place, item, others=(), hint="", fresh=False):
-        """place 是要顯示在哪裡：小視窗或主視窗（App 自己）。"""
-        self.asker, self.others, self.hint = place, tuple(i for i in others if i != item), hint
+    def ask(self, place, item, others=(), hint="", found=None):
+        """place 是要顯示在哪裡：小視窗、主視窗（App 自己）或找裝備的分頁。found 是從哪一份找到的清單點進來的。"""
         if place is self:
             self.tabs.select(self.search_tab)
-        place.view.show(Result(item, time.time()), self.others, hint)  # 先換掉上一樣東西的價格
-        self.market.ask(item, fresh)
+        blank = Result(item, time.time(), part=found.part, only=found.only) if found else Result(item, time.time())
+        place.view.start(blank, tuple(i for i in others if i != item), hint, found)  # 先換掉上一樣東西的價格
+        self.settle(place)
+        self.narrow(place, blank, blank.only)
+
+    def narrow(self, place, result, only, fresh=False):
+        """同一樣東西，請官網照條件列出來。沒有條件就是全部。"""
+        self.listen(place)
+        if only == ANY:
+            self.market.ask(result.item, fresh)
+        else:
+            self.market.narrow(result.item, result.part, only, fresh)
+
+    def find(self, place, part, only, fresh=False):
+        """不指定名稱，找某一類裡符合條件的裝備。"""
+        self.listen(place)
+        place.view.start(Found(part, only, time.time()))
+        self.settle(place)
+        self.market.find(part, only, fresh)
 
     def ask_variant(self, place, result, variant):
-        self.asker, self.gear = place, result
-        self.others, self.hint = (), ""
+        self.listen(place)
         self.market.ask_variant(result, variant)
 
+    def listen(self, place):
+        """之後查到的東西給 place 看。一次只查一樣，別的畫面還在等的要告訴它停了。"""
+        if self.asker and self.asker is not place:
+            self.asker.view.stopped()
+        self.asker = place
+
     def back(self, place):
-        """從某一種數值回到整份清單，不用再問官網。"""
+        """回到上一層的清單，不用再問官網。"""
         self.asker = None  # 還沒查完的就不用顯示了
-        place.view.show(self.gear)
-        if place is self.popup:
-            self.popup.refresh()
+        place.view.back()
+        self.settle(place)
 
     def again(self, place, result):
         if result.variant:
             self.market.kept.pop((result.item, result.variant.raw), None)
-            self.ask_variant(place, self.gear, result.variant)
+            self.ask_variant(place, result, result.variant)
         else:
-            self.ask(place, result.item, self.others, self.hint, fresh=True)
+            self.narrow(place, result, result.only, fresh=True)
+
+    def settle(self, place):
+        """小視窗的內容變多變少之後，重新擺好位置。"""
+        if place is self.popup and self.popup.open:
+            self.popup.refresh()
 
     def left(self, place):
         if self.asker is place:
             self.asker = None
 
-    def open_site(self, item):
-        webbrowser.open(f"{SITE}?q={quote(item.zh)}&pick={quote(item.ko)}")
+    def open_site(self, item, part="", only=ANY):
+        webbrowser.open(address(item, part, only.askable()))
 
     # ------------------------------------------------------------ 自己打字找
 
@@ -399,7 +429,7 @@ class App:
 
     def key_pressed(self, where, area, img):
         p = self.popup
-        was_open, price = p.open, p.view.now is not None and not p.view.now.error
+        was_open, price = p.open, p.view.good
         if was_open:
             on_it, same = p.has(*where), abs(where[0] - p.spot[0]) + abs(where[1] - p.spot[1]) <= 6
             p.close()
@@ -511,13 +541,12 @@ class App:
             self.say(f"{key} 被別的程式占用了，請到「設定」換一個", RED)
 
     def on_price(self, result):
-        self.cube_tab.on_price(result)
-        place = self.asker
-        if place is None:
-            return
-        place.view.show(result, self.others, self.hint)
-        if place is self.popup and self.popup.open:
-            self.popup.refresh()
+        place, found = self.asker, isinstance(result, Found)
+        if not found:
+            self.cube_tab.on_price(result)
+        if place:
+            (place.view.found if found else place.view.show)(result)
+            self.settle(place)
 
     # ------------------------------------------------------------ 更新
 
@@ -559,6 +588,60 @@ class App:
         self.market.close()
         self.hotkey.close()
         self.root.destroy()
+
+
+class FindTab:
+    """找裝備：不用知道名稱，選分類和條件，把符合的都列出來。"""
+
+    def __init__(self, app):
+        self.app = app
+        self.kinds = {"": None, **{f"{where} {name}": (where, name) for where, names in CODES.items() for name in names}}
+        s = {"part": "鞋子", "grade": "不限", "wants": [[f"{POTENTIAL} DEX%", "9"]], **app.settings["find"]}
+        tab = ttk.Frame(app.tabs, padding=10)
+        app.tabs.add(tab, text="找裝備")
+        line = ttk.Frame(tab)
+        line.pack(fill="x")
+        self.part, self.grade = tk.StringVar(value=s["part"]), tk.StringVar(value=s["grade"])
+        for label, var, values, width in (("分類", self.part, list(CATS), 10), ("潛能等級", self.grade, ["不限", *GRADES], 7)):
+            ttk.Label(line, text=label).pack(side="left")
+            ttk.Combobox(line, textvariable=var, values=values, width=width, state="readonly", height=20).pack(side="left", padx=(6, 16))
+        ttk.Button(line, text="找", width=8, command=self.go).pack(side="left")
+        self.wants = []
+        for k in range(3):
+            line = ttk.Frame(tab)
+            line.pack(fill="x", pady=(6 if k == 0 else 2, 0))
+            kind, least = (tk.StringVar(value=v) for v in (s["wants"][k] if k < len(s["wants"]) else ("", "")))
+            ttk.Label(line, text="要有" if k == 0 else "還要有").pack(side="left")
+            ttk.Combobox(line, textvariable=kind, values=list(self.kinds), width=20, state="readonly", height=20).pack(side="left", padx=6)
+            ttk.Label(line, text="至少").pack(side="left")
+            entry = ttk.Entry(line, textvariable=least, width=6, justify="right")
+            entry.pack(side="left", padx=6)
+            entry.bind("<Return>", lambda e: self.go())
+            self.wants.append((kind, least))
+        self.view = PriceView(tab, app.actions(self), lines=0)
+        self.view.pack(fill="both", expand=True, pady=(10, 0))
+        self.view.message("不用知道名稱也能找", "選分類和想要的潛能，會列出交易所裡所有符合的裝備，便宜的在前面。\n三行潛能加起來算，全屬性也算在裡面。\n"
+                          "「至少」空著，就是有那一條就好。", typed=None)
+
+    def values(self):
+        return {"part": self.part.get(), "grade": self.grade.get(), "wants": [[k.get(), n.get()] for k, n in self.wants]}
+
+    def go(self):
+        only = Filter("" if self.grade.get() == "不限" else self.grade.get())
+        for name, least in self.wants:
+            kind, n = self.kinds.get(name.get()), least.get().strip().rstrip("%")
+            if not kind:
+                continue
+            if n and not n.isdigit() or n and int(n) > top(kind):
+                self.view.message("「至少」要填數字", f"{kind[1]} 最多填到 {top(kind)}。", typed=None)
+                return
+            only = only.put(kind, int(n or 1) or 1)
+        if only == ANY:
+            self.view.message("先選一個條件", "選潛能等級，或是想要有的潛能。", typed=None)
+        elif only.askable() != only:
+            self.view.message("條件重複了", "全屬性% 已經算在 STR%、DEX%、INT%、LUK% 裡面，選一種就好。", typed=None)
+        else:
+            self.app.find(self, self.part.get(), only)
 
 
 class CubeTab:
@@ -694,7 +777,7 @@ class CubeTab:
         if item:
             self.waiting = item
             self.price_note.config(text="查詢中…")
-            self.app.asker = None
+            self.app.listen(None)
             self.app.market.ask(item)
 
     def on_price(self, result):

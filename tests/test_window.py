@@ -12,12 +12,24 @@ import numpy as np  # noqa: E402
 
 import market as m  # noqa: E402
 from game_eyes import Box, Item, Match, Seen  # noqa: E402
+from gear import ANY, POTENTIAL, Filter  # noqa: E402
 
 BOOK, BOOK30 = Item("[技能書]無雙劍舞 20", "a"), Item("[技能書]無雙劍舞 30", "b")
 OFFERS = tuple(m.Offer("甲", "5 天", 1, p) for p in (100, 66666, 70000))
 PAST = (m.Past(30, 50, 50, 530, 600, 1, 900, "+1.0%"), m.Past(7, 0))
-GEAR = m.Result(Item("刀劍耳環", "c"), time.time(), 9, 250000, 9, variants=(
-    m.Variant(5, ("HP+29",), "", (), 1, 250000, 250000, "x"), m.Variant(5, ("HP+30",), "罕見", ("DEX+9%",), 1, 900000, 900000, "y")), partial=True, done=True)
+DEX = ANY.put((POTENTIAL, "DEX%"), 1)
+
+
+def kind(low, hp, *potential, grade="罕見"):
+    """裝備的一種數值。"""
+    return m.Variant(5, (f"HP+{hp}",), grade if potential else "", potential, 1, low, low, f"{low} {hp}")
+
+
+PLAIN, NINE, HIGH = kind(250000, 29), kind(900000, 30, "DEX+9%", "INT+12"), kind(80000000, 31, "全屬性+6%", "DEX+6%", "DEX+6%")
+GEAR = m.Result(Item("刀劍耳環", "c"), time.time(), 9, 250000, 9, variants=(PLAIN, NINE), partial=True, done=True, part="耳環")
+SOME = GEAR._replace(listed=2, low=900000, variants=(NINE, HIGH), partial=False, only=DEX)  # 官網照 DEX% 給的
+FOUND = m.Found("耳環", DEX, time.time(), (m.Gear(Item("玫瑰耳環", "d"), 90, "弓箭手·盜賊", 3, 700000, 9), m.Gear(GEAR.item, 100, "", 2, 900000, 9),
+                                        m.Gear(Item("草莓耳環", "e"), 85, "法師", 1, 999999, 9)), done=True)
 IMAGE = np.zeros((50, 50, 3), np.uint8)
 RealEyes = pc.Eyes
 AREA = (0, 0, 50, 50)
@@ -43,7 +55,7 @@ class Window(unittest.TestCase):
             pass
 
     def text(self, view=None):
-        return (view or self.popup.view).text.get("1.0", "end")
+        return (view or self.popup.view).text.get("1.0", "end").replace("\u00a0", " ")
 
     def press(self, where=(300, 300), seen=None):
         """按快捷鍵，認字的結果直接給它。"""
@@ -53,10 +65,12 @@ class Window(unittest.TestCase):
         self.app.root.update()
 
     def click(self, view, label):
-        """用滑鼠點畫面上寫著 label 的地方。"""
+        """用滑鼠點畫面上寫著 label 的連結。"""
         t = view.text
         self.app.root.update()
         at = t.search(label, "1.0")
+        while at and not self.can_click(view, at) and (more := t.search(label, f"{at}+1c", "end")):  # 說明文字裡也可能有一樣的字
+            at = more
         self.assertTrue(at, f"沒有「{label}」：{self.text(view)}")
         t.see(at)
         x, y, w, h = t.bbox(at)
@@ -64,6 +78,11 @@ class Window(unittest.TestCase):
         self.assertEqual(t["cursor"], "hand2", f"「{label}」不能點")
         t.event_generate("<Button-1>", x=x + w // 2, y=y + h // 2)
         self.app.root.update()
+
+    def can_click(self, view, where):
+        """where 是位置，或畫面上的字。"""
+        at = where if where[0].isdigit() and "." in where else view.text.search(where, "1.0")
+        return any(n in view.does for n in view.text.tag_names(at))
 
     def ok(self, *items, cut=False, score=1.0):
         return Seen("ok", "", tuple(Match(i, score) for i in items), Box(10, 10, 200, 200, cut))
@@ -81,6 +100,9 @@ class Window(unittest.TestCase):
         self.assertIn("中位數 530", s)
         self.assertIn("沒有成交", s)
         self.assertNotIn("查詢中", s)
+        self.app.on_price(m.Result(BOOK, time.time(), 14, 100, 9, OFFERS, (PAST[0], m.Past(7, None)), done=True))
+        self.assertIn("沒有拿到", self.text())
+        self.assertNotIn("沒有成交", self.text())
 
     def test_wrong_guess(self):
         self.press(seen=self.ok(BOOK, BOOK30))
@@ -172,28 +194,219 @@ class Window(unittest.TestCase):
         self.app.keep_picture((1, 1), AREA, IMAGE, Seen("none"))
         self.assertEqual(len(list(pc.PICTURES.glob("*.png"))), 0)
 
+    def look_at_gear(self, result=GEAR):
+        self.press(seen=self.ok(result.item))
+        self.app.on_price(result)
+        return self.popup.view
+
     def test_gear(self):
-        self.press(seen=self.ok(GEAR.item))
-        self.app.on_price(GEAR)
+        view, narrow = self.look_at_gear(), self.market.narrow
+        self.assertIn("最新上架的 100 種", self.text())
+        self.click(view, "DEX%")
+        narrow.assert_called_once_with(GEAR.item, "耳環", DEX, False)  # 手上的不齊，請官網照條件找
         s = self.text()
-        self.assertIn("全部 2", s)
-        self.assertIn("最新上架的 100 種", s)
-        self.click(self.popup.view, "罕見 1")
-        self.assertNotIn("HP+29", self.text())
-        self.click(self.popup.view, "900,000")
-        self.market.ask_variant.assert_called_once_with(GEAR, GEAR.variants[1])
-        self.app.on_price(GEAR._replace(variant=GEAR.variants[1], offers=OFFERS[1:], past=PAST))
+        self.assertIn("先列出已經看到的", s)
+        self.assertIn("DEX 9%", s)
+        self.assertNotIn("HP+29", s)
+        self.app.on_price(SOME)
+        s = self.text()
+        self.assertIn("DEX%：2 種，最低 90 萬", s)
+        self.assertIn("最低 250,000  25 萬　上架 9 件", s)  # 最上面還是整樣裝備的價格
+        self.click(view, "18%")
+        s = self.text()
+        self.assertIn("DEX 18% 以上：1 種，最低 8,000 萬", s)
+        self.assertNotIn("HP+30", s)
+        self.click(view, "80,000,000")
+        self.market.ask_variant.assert_called_once_with(SOME, HIGH)
+        self.app.on_price(SOME._replace(variant=HIGH, offers=OFFERS[1:], past=PAST))
         self.assertIn("潛能同樣是「罕見」", self.text())
-        self.click(self.popup.view, "回到清單")
-        self.assertIn("900,000", self.text())
-        self.assertEqual(self.market.ask_variant.call_count, 1)  # 回清單不用再問官網
+        self.click(view, "回到清單")
+        self.assertIn("DEX 18% 以上：1 種", self.text())
+        self.click(view, "清除條件")
+        self.assertIn("HP+29", self.text())
+        self.assertEqual((narrow.call_count, self.market.ask.call_count), (1, 1))  # 已經有的都不用再問官網
+
+    def test_gear_conditions_that_lead_nowhere(self):
+        """手上的清單是齊的：全部自己挑，選了也不會有東西的變灰。"""
+        view = self.look_at_gear(GEAR._replace(partial=False, variants=(PLAIN, NINE, HIGH, *(kind(n, n, "STR+3%", grade="特殊") for n in range(40, 44)))))
+        self.assertTrue(self.can_click(view, "STR%"))
+        self.click(view, "特殊")
+        self.assertIn("特殊：4 種", self.text())
+        self.assertFalse(self.can_click(view, "DEX%"))
+        self.assertTrue(self.can_click(view, "STR%"))
+        self.assertTrue(self.can_click(view, "罕見"))  # 換一個等級還是可以
+        self.click(view, "特殊")  # 再按一次就是不要了
+        self.assertIn("HP+29", self.text())
+        self.assertNotIn("可升級次數…", self.text().partition("更多條件")[0])
+        self.click(view, "更多條件")
+        self.click(view, "INT")  # 潛能的第一個 INT 是 INT%
+        self.market.narrow.assert_not_called()
+
+    def test_one_kind_needs_no_conditions(self):
+        """只有一種數值時，賣家和行情直接列出來。"""
+        self.look_at_gear(GEAR._replace(partial=False, variants=(NINE,), offers=OFFERS[1:], past=PAST))
+        s = self.text()
+        self.assertNotIn("清除條件", s)
+        self.assertNotIn("等級", s.replace("潛能等級", ""))
+        for part in ("HP+30", "DEX+9%", "中位數 530", "66,666", "潛能同樣是「罕見」"):
+            self.assertIn(part, s)
+
+    def test_gear_when_the_site_fails(self):
+        view = self.look_at_gear()
+        self.click(view, "DEX%")
+        self.app.on_price(m.Result(GEAR.item, time.time(), part="耳環", only=DEX, error="官網沒有回應，請等一下再試。", done=True))
+        s = self.text()
+        self.assertIn("官網沒有回應，請等一下再試。下面只有", s)
+        self.assertIn("DEX 9%", s)
+        self.click(view, "清除條件")
+        self.click(view, "DEX%")
+        self.assertEqual(self.market.narrow.call_count, 2)  # 再選一次就再問一次
+
+    def test_gear_refresh_keeps_the_conditions(self):
+        view = self.look_at_gear()
+        self.click(view, "DEX%")
+        self.app.on_price(SOME)
+        self.click(view, "18%")
+        self.click(view, "重新整理")
+        self.market.narrow.assert_called_with(SOME.item, "耳環", DEX, True)
+        self.assertIn("找全部符合的", self.text())
+        self.app.on_price(SOME._replace(variants=(NINE, HIGH._replace(low=70000000))))
+        self.assertIn("DEX 18% 以上：1 種，最低 7,000 萬", self.text())
+
+    def test_same_condition_on_the_others(self):
+        """「其他耳環也找」→ 找到的清單 → 點一樣 → 回到清單。"""
+        view = self.look_at_gear()
+        self.click(view, "DEX%")
+        self.app.on_price(SOME)
+        self.click(view, "其他耳環也找")
+        self.market.find.assert_called_once_with("耳環", DEX, False)
+        self.assertIn("查詢中", self.text())
+        self.app.on_price(SOME)  # 剛才那樣裝備晚到的結果，不要蓋掉
+        self.app.on_price(FOUND)
+        s = self.text()
+        self.assertIn("3 樣裝備，共 6 件符合", s)
+        self.click(view, "弓箭手")
+        s = self.text()
+        self.assertNotIn("草莓耳環", s)  # 法師的
+        self.assertIn("刀劍耳環", s)  # 誰都能穿
+        self.click(view, "玫瑰耳環")
+        rose = FOUND.gears[0].item
+        self.market.narrow.assert_called_with(rose, "耳環", DEX, False)
+        self.app.on_price(m.Result(rose, time.time(), 3, 700000, 9, variants=(NINE, HIGH), done=True, part="耳環", only=DEX))
+        self.assertIn("符合條件的 3 件", self.text())
+        self.click(view, "回到找到的裝備")
+        self.assertIn("玫瑰耳環", self.text())
+        self.assertNotIn("草莓耳環", self.text())
+        self.assertEqual(self.market.find.call_count, 1)
+
+    def test_looking_up_something_else_stops_the_search(self):
+        """找到一半去遊戲裡按快捷鍵：那一頁要說停了、可以重新整理，不能一直寫查詢中。"""
+        tab, half = self.app.find_tab, FOUND._replace(gears=FOUND.gears[:1], done=False)
+        self.app.tabs.select(1)
+        self.app.find(tab, "耳環", DEX)
+        self.app.on_price(half)
+        self.assertIn("查詢中", self.text(tab.view))
+        self.press(seen=self.ok(BOOK))
+        s = self.text(tab.view)
+        self.assertNotIn("查詢中", s)
+        self.assertIn("改查別的了", s)
+        self.assertIn("玫瑰耳環", s)
+        self.app.on_price(m.Result(BOOK, time.time(), 14, 100, done=True))
+        self.assertIn("上架 14 件", self.text())
+        self.click(tab.view, "重新整理")
+        self.market.find.assert_called_with("耳環", DEX, True)
+        self.app.on_price(half)
+        self.click(tab.view, "玫瑰耳環")  # 還沒找完就點進去，回來時一樣可以重新整理
+        self.click(tab.view, "回到找到的裝備")
+        self.assertIn("改查別的了", self.text(tab.view))
+        self.click(tab.view, "重新整理")
+        self.assertEqual(self.market.find.call_count, 3)
+
+    def test_gear_interrupted(self):
+        self.app.ask(self.app, GEAR.item)
+        self.app.on_price(GEAR)
+        view = self.app.view
+        self.click(view, "DEX%")
+        self.app.on_price(m.Result(GEAR.item, time.time(), part="耳環", only=DEX))
+        self.press(seen=self.ok(BOOK))
+        s = self.text(view)
+        self.assertIn("改查別的了", s)
+        self.assertNotIn("正在官網找", s)
+        self.click(view, "清除條件")
+        self.click(view, "DEX%")
+        self.assertEqual(self.market.narrow.call_count, 2)
+        self.click(view, "900,000")
+        self.app.on_price(GEAR._replace(variant=NINE, done=False))
+        self.assertIn("回到清單", self.text(view))
+        self.click(view, "回到清單")  # 條件的清單剛才被打斷，要接著查
+        self.assertEqual(self.market.narrow.call_count, 3)
+        self.app.on_price(GEAR._replace(variant=NINE, offers=OFFERS[1:]))  # 晚到的，不要又跳回去
+        self.assertNotIn("回到清單", self.text(view))
+
+    def test_loosen_the_condition(self):
+        """找 9% 以上點進來的，手上沒有比較少的，要再問官網才知道。"""
+        dex9, view = DEX.put((POTENTIAL, "DEX%"), 9), self.app.find_tab.view
+        self.app.tabs.select(1)
+        self.app.find(self.app.find_tab, "耳環", dex9)
+        self.app.on_price(FOUND._replace(only=dex9))
+        self.click(view, "刀劍耳環")
+        self.market.narrow.assert_called_with(GEAR.item, "耳環", dex9, False)
+        self.app.on_price(SOME._replace(only=dex9))
+        self.assertIn("有就好   9%  90 萬   18%  8,000 萬", self.text(view))
+        self.click(view, "18%")
+        self.assertIn("DEX 18% 以上：1 種", self.text(view))
+        self.assertEqual(self.market.narrow.call_count, 1)
+        self.click(view, "有就好")
+        self.market.narrow.assert_called_with(GEAR.item, "耳環", DEX, False)
+        self.app.on_price(SOME._replace(variants=(kind(500000, 28, "DEX+6%"), NINE, HIGH), low=500000))
+        s = self.text(view)
+        self.assertIn(" 6%  50 萬   9%  90 萬   18%  8,000 萬", s)
+        self.assertNotIn("有就好", s)
+        self.click(view, "清除條件")
+        self.market.ask.assert_called_once_with(GEAR.item, False)
+
+    def test_find_tab(self):
+        tab = self.app.find_tab
+        self.app.tabs.select(1)
+        tab.part.set("披風")
+        for k, (name, least) in enumerate((("潛能 LUK%", "9%"), ("能力 物防", ""), ("", "5"))):
+            tab.wants[k][0].set(name)
+            tab.wants[k][1].set(least)
+        tab.go()
+        only = ANY.put((POTENTIAL, "LUK%"), 9).put(("能力", "物防"), 1)
+        self.market.find.assert_called_once_with("披風", only, False)
+        self.app.on_price(FOUND._replace(part="披風", only=only))
+        self.assertIn("披風：LUK 9% 以上、能力 物防", self.text(tab.view))
+        with mock.patch.object(pc.webbrowser, "open") as page:
+            self.click(tab.view, "官網")
+            page.assert_called_once_with("https://rebirth-maple.com/zh-tw/market?cat=Cape&opt=10013%3A1%3A%2C20104%3A9%3A")
+        self.assertFalse(self.popup.open)
+        for name, least, said in (("潛能 LUK%", "很多", "要填數字"), ("潛能 LUK%", "101", "最多填到 100"), ("", "", "先選一個條件")):
+            tab.wants[1][0].set("")
+            tab.wants[0][0].set(name)
+            tab.wants[0][1].set(least)
+            tab.go()
+            self.assertIn(said, self.text(tab.view))
+        for k, name in enumerate(("潛能 全屬性%", "潛能 DEX%")):
+            tab.wants[k][0].set(name)
+            tab.wants[k][1].set("3")
+        tab.go()
+        self.assertIn("選一種就好", self.text(tab.view))
+        self.assertEqual(self.market.find.call_count, 1)
+        self.app.save()
+        saved = self.app.read_settings()["find"]
+        self.assertEqual((saved["part"], saved["wants"][:2]), ("披風", [["潛能 全屬性%", "3"], ["潛能 DEX%", "3"]]))
+        tab.wants[0][0].set("")
+        tab.grade.set("無潛能")
+        tab.wants[1][0].set("")
+        tab.go()
+        self.market.find.assert_called_with("披風", Filter("無潛能"), False)
 
     def test_popup_stays_on_screen_and_off_the_item(self):
         (_, _, right, bottom), (_, _, work_right, work_bottom) = pc.eyes.monitor_at(300, 300)
         for x, y in ((5, 5), (right - 5, 5), (right - 5, bottom - 5), (5, bottom - 5), (right // 2, bottom // 2)):
-            self.app.asker = self.popup
-            self.popup.view.show(m.Result(BOOK, time.time(), 14, 100, 9, OFFERS, PAST, done=True))
-            self.popup.show((x, y))
+            self.press((x, y), self.ok(BOOK)._replace(box=None))
+            self.app.on_price(m.Result(BOOK, time.time(), 14, 100, 9, OFFERS, PAST, done=True))
             self.app.root.update()
             w = self.popup.win
             self.assertGreaterEqual(w.winfo_x(), 0)
@@ -224,8 +437,9 @@ class Window(unittest.TestCase):
         self.app.typed.set("無雙 30")
         self.assertEqual([i.zh for i in self.app.found_items], ["[技能書]無雙劍舞 30"])
         self.app.pick_first()
-        self.assertEqual(self.market.ask.call_args[0][0].zh, "[技能書]無雙劍舞 30")
-        self.app.on_price(m.Result(BOOK30, time.time(), 3, 5, done=True))
+        asked = self.market.ask.call_args[0][0]
+        self.assertEqual(asked.zh, "[技能書]無雙劍舞 30")
+        self.app.on_price(m.Result(asked, time.time(), 3, 5, done=True))
         self.assertIn("上架 3 件", self.text(self.app.view))
         self.assertFalse(self.popup.open)
 

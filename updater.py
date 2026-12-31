@@ -14,7 +14,7 @@ import webbrowser
 
 import certifi
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 REPO = "FrankLi-0601/maple-price-check"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
 PAGE = f"https://github.com/{REPO}/releases/latest"
